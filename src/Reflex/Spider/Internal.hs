@@ -900,13 +900,13 @@ behaviorPull !p = Behavior $ do
   val <- liftIO $ readIORef $ pullValue p
   case val of
     Just subscribed -> do
-      trackRead (pullSubscribedInvalidators subscribed) $ BehaviorSubscribedPull subscribed
+      trackRead (pullSubscribedInvalidators subscribed) $ ReadSetPull subscribed
       liftIO $ touch $ pullSubscribedOwnInvalidator subscribed
       return $ pullSubscribedValue subscribed
     Nothing -> do
       i <- liftIO $ newInvalidatorPull p
       wi <- liftIO $ mkWeakPtrWithDebug i "InvalidatorPull"
-      parentsRef <- liftIO $ newIORef []
+      parentsRef <- liftIO $ newIORef ReadSetEmpty
       !holdInits <- asks behaviorEnvHoldInits
       a <- liftIO $ runBehaviorM (pullCompute p) $ BehaviorEnv (Just wi) (Just parentsRef) holdInits
       inv0 <- maybeToList <$> asks behaviorEnvInvalidator
@@ -920,7 +920,7 @@ behaviorPull !p = Behavior $ do
               , pullSubscribedParents = parents
               }
       liftIO $ writeIORef (pullValue p) $ Just subscribed
-      asks behaviorEnvParents >>= mapM_ (\r -> liftIO $ modifyIORef' r (BehaviorSubscribedPull subscribed :))
+      asks behaviorEnvParents >>= mapM_ (\r -> liftIO $ modifyIORef' r $ ReadSetPull subscribed)
       return a
 
 behaviorDyn :: Patch p => Dyn x p -> Behavior x (PatchTarget p)
@@ -931,15 +931,15 @@ readHoldTracked :: Hold x p -> BehaviorM x (PatchTarget p)
 readHoldTracked h = do
   result <- liftIO $ readIORef $ holdValue h
   HoldLive _ invalidators _ <- liftIO $ readIORef $ holdState h
-  trackRead invalidators $ BehaviorSubscribedHold h
+  trackRead invalidators $ ReadSetHold h
   liftIO $ touch h -- Otherwise, if this gets inlined enough, the hold's parent reference may get collected
   return result
 
 {-# INLINE trackRead #-}
-trackRead :: IORef (InvalidatorList x) -> SomeBehaviorSubscribed x -> BehaviorM x ()
-trackRead invalidatorsRef subscribed = do
+trackRead :: IORef (InvalidatorList x) -> (BehaviorReadSet x -> BehaviorReadSet x) -> BehaviorM x ()
+trackRead invalidatorsRef addToReadSet = do
   asks behaviorEnvInvalidator >>= mapM_ (liftIO . addInvalidatorAmortized invalidatorsRef)
-  asks behaviorEnvParents >>= mapM_ (\r -> liftIO $ modifyIORef' r (subscribed :))
+  asks behaviorEnvParents >>= mapM_ (\r -> liftIO $ modifyIORef' r addToReadSet)
 
 data InvalidatorList x = InvalidatorList
   { invalidatorListSize :: !Int
@@ -1201,9 +1201,14 @@ hold v0 e = do
   defer $ SomeHoldInit h
   return h
 
+data BehaviorReadSet x
+  = ReadSetEmpty
+  | forall p. ReadSetHold (Hold x p) !(BehaviorReadSet x)
+  | forall a. ReadSetPull (PullSubscribed x a) !(BehaviorReadSet x)
+
 data BehaviorEnv x = BehaviorEnv
   { behaviorEnvInvalidator :: !(Maybe (Weak (Invalidator x)))
-  , behaviorEnvParents :: !(Maybe (IORef [SomeBehaviorSubscribed x]))
+  , behaviorEnvParents :: !(Maybe (IORef (BehaviorReadSet x)))
   , behaviorEnvHoldInits :: IORef [SomeHoldInit x]
   }
 
@@ -1219,16 +1224,12 @@ instance Monad (BehaviorM x) where
   fail s = BehaviorM $ fail s
 #endif
 
-data SomeBehaviorSubscribed x
-  = forall p. BehaviorSubscribedHold (Hold x p)
-  | forall a. BehaviorSubscribedPull (PullSubscribed x a)
-
 data PullSubscribed x a
   = PullSubscribed
   { pullSubscribedValue :: !a
   , pullSubscribedInvalidators :: !(IORef (InvalidatorList x))
   , pullSubscribedOwnInvalidator :: !(Invalidator x)
-  , pullSubscribedParents :: ![SomeBehaviorSubscribed x] -- Need to keep parent behaviors alive, or they won't let us know when they're invalidated
+  , pullSubscribedParents :: !(BehaviorReadSet x) -- Need to keep parent behaviors alive, or they won't let us know when they're invalidated
   }
 
 data Pull x a
@@ -1364,7 +1365,7 @@ switchSubscribedHeight :: SwitchSubscribed x a -> IORef Height
 switchSubscribedHeight = eventNodeHeightRef . switchSubscribedNode
 
 data SwitchState x a
-  = SwitchLive !(Behavior x (Event x a)) !(IORef [SomeBehaviorSubscribed x]) !(Weak (Invalidator x)) !(EventSubscription x)
+  = SwitchLive !(Behavior x (Event x a)) !(IORef (BehaviorReadSet x)) !(Weak (Invalidator x)) !(EventSubscription x)
   | SwitchParentUnsubscribed
 
 data CoincidenceSubscribed x a
@@ -1538,7 +1539,7 @@ switchUncachedImpl b = Event $ \sub -> do
       (whoCreatedIORef stateRef)
   let heightRef = eventNodeHeightRef node
   invalidatorRef <- liftIO $ newIORef $ error "switchUncached: invalidator not yet created"
-  readSetRef <- liftIO $ newIORef [] -- TODO: This should be unnecessary, because it will always be filled with just the single parent behavior
+  readSetRef <- liftIO $ newIORef ReadSetEmpty -- TODO: This should be unnecessary, because it will always be filled with just the single parent behavior
   nid <- liftIO newNodeId
   let !subscribed =
         SwitchSubscribed
@@ -1576,7 +1577,7 @@ switchUncachedImpl b = Event $ \sub -> do
 subscribeSwitchCurrentParent
   :: SwitchSubscribed x a
   -> Behavior x (Event x a)
-  -> IORef [SomeBehaviorSubscribed x]
+  -> IORef (BehaviorReadSet x)
   -> IORef [SomeHoldInit x]
   -> (Event x a -> Subscriber x a -> IO (SubscribeResult x a))
   -> IO (SubscribeResult x a)
@@ -2458,7 +2459,7 @@ runFrame a = SpiderHost $ do
     {-# SCC "switchSubscribed" #-}
     readIORef (switchSubscribedState subscribed) >>= \case
       SwitchLive behavior readSetRef _ oldSubscription -> do
-        writeIORef readSetRef []
+        writeIORef readSetRef ReadSetEmpty
         _ <- subscribeSwitchCurrentParent subscribed behavior readSetRef (eventEnvHoldInits env) subscribeReconnect
         return $ Just oldSubscription
       -- Can't happen: unsubscribing finalizes the switch's weak invalidator,
