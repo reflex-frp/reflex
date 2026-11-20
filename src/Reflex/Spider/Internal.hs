@@ -1264,11 +1264,7 @@ data SomeHoldInit x = forall p. Patch p => SomeHoldInit !(Hold x p)
 
 data SomeDynInit x = forall p. Patch p => SomeDynInit !(Dyn x p)
 
-data SomeMergeUpdate x = SomeMergeUpdate
-  { _someMergeUpdate_update :: !(EventM x [EventSubscription x])
-  , _someMergeUpdate_invalidateHeight :: !(IO ())
-  , _someMergeUpdate_recalculateHeight :: !(IO ())
-  }
+data SomeMergeUpdate x = forall map v s. SomeMergeUpdate (EventM x [EventSubscription x]) (MergeSubscribed x map v s)
 
 newtype SomeMergeInit x = SomeMergeInit {unSomeMergeInit :: EventM x ()}
 
@@ -2101,16 +2097,70 @@ forgetMergeParentHeight :: IORef HeightBag -> EventSubscription x -> IO ()
 forgetMergeParentHeight heightBagRef subscription =
   modifyIORef' heightBagRef . heightBagRemoveParent =<< eventSubscriptionHeight subscription
 
-checkCycle :: HasSpiderTimeline x => EventNode x -> EventM x ()
+data MergeSubscribed x map v s = MergeSubscribed
+  { mergeSubscribedNode :: EventNode x
+  , mergeSubscribedHeight :: !(IORef Height)
+  , mergeSubscribedSubscriber :: Subscriber x (map v)
+  , mergeSubscribedParentOccurrences :: !(IORef (map v))
+  , mergeSubscribedHeightBag :: !(IORef HeightBag)
+  , mergeSubscribedParents :: !(IORef (map s))
+  , mergeSubscribedChangeSubscription :: !(IORef (MergeChangeSubscription x))
+  , mergeSubscribedPropagateAtHeight :: EventM x ()
+  }
+
+checkMergeNotUnsubscribed :: String -> MergeSubscribed x map v s -> IO ()
+checkMergeNotUnsubscribed debugNote subscribed =
+  when debugFrame $
+    readIORef (mergeSubscribedChangeSubscription subscribed) >>= \case
+      MergeChangeUnsubscribed -> error $ "merge: " <> debugNote
+      _ -> pure ()
+
+checkMergeParentCount :: IsMap map => MergeSubscribed x map v s -> IO ()
+checkMergeParentCount subscribed = do
+  parents <- readIORef $ mergeSubscribedParents subscribed
+  heights <- readIORef $ mergeSubscribedHeightBag subscribed
+  when (mapSize parents /= heightBagParentCount heights)
+    $ error
+    $ "merge: " <> show (mapSize parents) <> " parents, but the height bag has " <> show (heightBagParentCount heights)
+
+invalidateMergeHeight :: MergeSubscribed x map v s -> IO ()
+invalidateMergeHeight subscribed = do
+  checkMergeNotUnsubscribed "the height of an unsubscribed merge changes" subscribed
+  invalidateOwnHeight (mergeSubscribedHeight subscribed) (subscriberInvalidateHeight $ mergeSubscribedSubscriber subscribed)
+
+invalidateMergeHeightOnParentChange :: MergeSubscribed x map v s -> IO ()
+invalidateMergeHeightOnParentChange subscribed =
+  readIORef (mergeSubscribedChangeSubscription subscribed) >>= \case
+    -- runFrame runs the frame's unsubscriptions before this, so the merge may
+    -- already be unsubscribed
+    MergeChangeUnsubscribed -> pure ()
+    _ -> do
+      own <- readIORef $ mergeSubscribedHeight subscribed
+      case own of
+        ValidHeight -> do
+          heights <- readIORef $ mergeSubscribedHeightBag subscribed
+          case heightBagHeight heights of
+            new@ValidHeight | compareHeight own new == EQ -> pure ()
+            _ -> invalidateMergeHeight subscribed
+        InvalidHeight -> pure ()
+
+{-# INLINE recalculateMergeHeight #-}
+recalculateMergeHeight :: MergeSubscribed x map v s -> IO ()
+recalculateMergeHeight subscribed =
+  recalculateOwnHeight (mergeSubscribedHeight subscribed) (subscriberRecalculateHeight $ mergeSubscribedSubscriber subscribed) $ do
+    checkMergeNotUnsubscribed "an unsubscribed merge recalculates its height" subscribed
+    heightBagHeight <$> readIORef (mergeSubscribedHeightBag subscribed)
+
+checkCycle :: HasSpiderTimeline x => MergeSubscribed x map v s -> EventM x ()
 checkCycle subscribed = do
-  height <- liftIO $ readIORef (eventNodeHeightRef subscribed)
+  height <- liftIO $ readIORef $ mergeSubscribedHeight subscribed
   case height of
     ValidHeight -> when debugEnabled $ do
       currentHeight <- getCurrentHeight
       when ((height `compareHeight` currentHeight) /= GT)
         $ error
         $ "checkCycle: merge height " <> show height <> " not above current height " <> show currentHeight
-    InvalidHeight -> liftIO $ throwEventLoopException subscribed
+    InvalidHeight -> liftIO $ throwEventLoopException $ mergeSubscribedNode subscribed
 
 {-# INLINE genericMergeCheap #-}
 genericMergeCheap
@@ -2123,122 +2173,89 @@ genericMergeCheap getParent getInitialSubscribers updateFunc d = Event $ \sub ->
   heightBagRef <- liftIO $ newIORef heightBagEmpty
   parentsRef :: IORef (map s) <- liftIO $ newIORef $ error "merge: parentsRef not yet initialized"
   changeSubdRef <- liftIO $ newIORef MergeChangeNotSubscribed
-  subscribed <-
+  node <-
     mkEventNode
       (error "merge: heightRef not yet initialized")
       (fmap (\(_ :=> parent) -> _eventSubscription_node (getParent parent)) . mapToList <$> readIORef parentsRef)
       (whoCreatedIORef changeSubdRef)
-  let heightRef = eventNodeHeightRef subscribed
+  let -- Without 'lazy', GHC makes the closures below capture the individual
+      -- fields instead of the whole record.
+      subscribed =
+        lazy
+          MergeSubscribed
+            { mergeSubscribedNode = node
+            , mergeSubscribedHeight = eventNodeHeightRef node
+            , mergeSubscribedSubscriber = sub
+            , mergeSubscribedParentOccurrences = accumRef
+            , mergeSubscribedHeightBag = heightBagRef
+            , mergeSubscribedParents = parentsRef
+            , mergeSubscribedChangeSubscription = changeSubdRef
+            , mergeSubscribedPropagateAtHeight = propagateAtHeight
+            }
 
-      scheduleSelf height = scheduleMerge height propagateAtHeight
-
-      -- propagateAtHeight and propagateAccumulated are defined outside
-      -- scheduleSelf so that they are allocated once per subscription
-      -- instead of on every call.
       propagateAtHeight = do
-        height <- liftIO $ readIORef heightRef
+        height <- liftIO $ readIORef $ mergeSubscribedHeight subscribed
         currentHeight <- getCurrentHeight
         case height `compareHeight` currentHeight of
           LT -> error "Somehow a merge's height has been decreased after it was scheduled"
-          GT -> scheduleMerge height propagateAtHeight -- The height has been increased by a coincidence event.
-          EQ -> propagateAccumulated
-
-      propagateAccumulated = do
-        vals <- liftIO $ readIORef accumRef
-        liftIO $ writeIORef accumRef $! mapEmpty
-        -- TODO: Assert that vals is not empty
-        subscriberPropagate sub vals
-
-      invalidateMyHeight = do
-        checkNotUnsubscribed "the height of an unsubscribed merge changes"
-        invalidateOwnHeight heightRef (subscriberInvalidateHeight sub)
-
-      -- An unsubscribed merge never changes its height.
-      checkNotUnsubscribed debugNote =
-        when debugFrame $
-          readIORef changeSubdRef >>= \case
-            MergeChangeUnsubscribed -> error $ "merge: " <> debugNote
-            _ -> pure ()
-
-      checkParentCount :: IO ()
-      checkParentCount = do
-        parents <- readIORef parentsRef
-        heights <- readIORef heightBagRef
-        when (mapSize parents /= heightBagParentCount heights)
-          $ error
-          $ "merge: " <> show (mapSize parents) <> " parents, but the height bag has " <> show (heightBagParentCount heights)
-
-      recalculateMyHeight = recalculateOwnHeight heightRef (subscriberRecalculateHeight sub) $ do
-        checkNotUnsubscribed "an unsubscribed merge recalculates its height"
-        when debugEnabled checkParentCount
-        heightBagHeight <$> readIORef heightBagRef
-
-      invalidateMyHeightOnParentChange =
-        readIORef changeSubdRef >>= \case
-          -- runFrame runs the frame's unsubscriptions before this, so the
-          -- merge may already be unsubscribed. Then it keeps its height.
-          MergeChangeUnsubscribed -> pure ()
-          _ -> do
-            own <- readIORef heightRef
-            case own of
-              ValidHeight -> do
-                heights <- readIORef heightBagRef
-                case heightBagHeight heights of
-                  new@ValidHeight | compareHeight own new == EQ -> pure ()
-                  _ -> invalidateMyHeight
-              InvalidHeight -> pure ()
+          GT -> scheduleMerge height $ mergeSubscribedPropagateAtHeight subscribed -- The height has been increased by a coincidence event.
+          EQ -> do
+            vals <- liftIO $ readIORef $ mergeSubscribedParentOccurrences subscribed
+            liftIO $ writeIORef (mergeSubscribedParentOccurrences subscribed) $! mapEmpty
+            -- TODO: Assert that vals is not empty
+            subscriberPropagate (mergeSubscribedSubscriber subscribed) vals
 
       {-# INLINE parentSubscriber #-}
       parentSubscriber :: forall a. EventM x (MapKey map a) -> Subscriber x (v a)
       parentSubscriber getKey =
-        Subscriber
-          { subscriberPropagate = \a -> do
-              checkCycle subscribed
-              oldM <- liftIO $ readIORef accumRef
-              k <- getKey
-              when debugFrame
-                $ debugOccurrence "merge: one parent fired twice in one frame"
-                $ mapLookup k oldM
-              let newM = mapInsert k a oldM
-              tracePropagate (Proxy :: Proxy x) $ "  size oldM = " <> show (mapSize oldM) <> "; size newM = " <> show (mapSize newM)
-              liftIO $ writeIORef accumRef $! newM
-              when (mapNull oldM) $ do
-                -- Only schedule the firing once
-                height <- liftIO $ readIORef heightRef
-                scheduleSelf height
-          , subscriberInvalidateHeight = \old -> do
-              heights <- readIORef heightBagRef
-              let heights' = heightBagInvalidateParent old heights
-              writeIORef heightBagRef $! heights'
-              own <- readIORef heightRef
-              case own of
-                ValidHeight ->
-                  when
-                    (compareHeight (heightBagSuccHeight heights') (heightBagSuccHeight heights) == LT)
-                    invalidateMyHeight
-                InvalidHeight -> pure ()
-          , subscriberRecalculateHeight = \new -> do
-              modifyIORef' heightBagRef $ heightBagRecalculateParent new
-              own <- readIORef heightRef
-              case own of
-                ValidHeight -> when (compareHeight own new /= GT) invalidateMyHeight
-                InvalidHeight -> pure ()
-              recalculateMyHeight
-          }
+        let fields = lazy subscribed
+        in Subscriber
+             { subscriberPropagate = \a -> do
+                 checkCycle fields
+                 oldM <- liftIO $ readIORef $ mergeSubscribedParentOccurrences fields
+                 k <- getKey
+                 when debugFrame
+                   $ debugOccurrence "merge: one parent fired twice in one frame"
+                   $ mapLookup k oldM
+                 let newM = mapInsert k a oldM
+                 tracePropagate (Proxy :: Proxy x) $ "  size oldM = " <> show (mapSize oldM) <> "; size newM = " <> show (mapSize newM)
+                 liftIO $ writeIORef (mergeSubscribedParentOccurrences fields) $! newM
+                 when (mapNull oldM) $ do
+                   -- Only schedule the firing once
+                   height <- liftIO $ readIORef $ mergeSubscribedHeight fields
+                   scheduleMerge height $ mergeSubscribedPropagateAtHeight fields
+             , subscriberInvalidateHeight = \old -> do
+                 heights <- readIORef $ mergeSubscribedHeightBag fields
+                 let heights' = heightBagInvalidateParent old heights
+                 writeIORef (mergeSubscribedHeightBag fields) $! heights'
+                 own <- readIORef $ mergeSubscribedHeight fields
+                 case own of
+                   ValidHeight ->
+                     when
+                       (compareHeight (heightBagSuccHeight heights') (heightBagSuccHeight heights) == LT)
+                       (invalidateMergeHeight fields)
+                   InvalidHeight -> pure ()
+             , subscriberRecalculateHeight = \new -> do
+                 modifyIORef' (mergeSubscribedHeightBag fields) $ heightBagRecalculateParent new
+                 own <- readIORef $ mergeSubscribedHeight fields
+                 case own of
+                   ValidHeight -> when (compareHeight own new /= GT) $ invalidateMergeHeight fields
+                   InvalidHeight -> pure ()
+                 recalculateMergeHeight fields
+             }
 
       -- TODO: Be able to run as much of this as possible promptly
       updateParents patch =
-        liftIO (readIORef changeSubdRef) >>= \case
+        liftIO (readIORef $ mergeSubscribedChangeSubscription subscribed) >>= \case
           MergeChangeUnsubscribed -> return []
           _ -> do
-            oldParents <- liftIO $ readIORef parentsRef
-            (subscriptionsToKill, newParents) <- updateFunc parentSubscriber heightBagRef oldParents patch
-            liftIO $ writeIORef parentsRef $! newParents
-            when debugEnabled $ liftIO checkParentCount
+            oldParents <- liftIO $ readIORef $ mergeSubscribedParents subscribed
+            (subscriptionsToKill, newParents) <- updateFunc parentSubscriber (mergeSubscribedHeightBag subscribed) oldParents patch
+            liftIO $ writeIORef (mergeSubscribedParents subscribed) $! newParents
+            when debugEnabled $ liftIO $ checkMergeParentCount subscribed
             return subscriptionsToKill
 
-      deferParentUpdate patch =
-        defer $ SomeMergeUpdate (updateParents patch) invalidateMyHeightOnParentChange recalculateMyHeight
+      deferParentUpdate patch = defer $ SomeMergeUpdate (updateParents patch) subscribed
 
   (dm, initialParentState) <- getInitialSubscribers initialParents parentSubscriber heightBagRef
   myHeight <- liftIO $ heightBagHeight <$> readIORef heightBagRef
@@ -2247,14 +2264,14 @@ genericMergeCheap getParent getInitialSubscribers updateFunc d = Event $ \sub ->
         if heightSlotPassed currentHeight myHeight -- The merge would have fired already in this frame
           then (if mapNull dm then Nothing else Just dm, mapEmpty)
           else (Nothing, dm)
-  unless (mapNull accum) $ scheduleSelf myHeight
+  unless (mapNull accum) $ scheduleMerge myHeight propagateAtHeight
   liftIO $ writeIORef accumRef $! accum
-  liftIO $ writeIORef heightRef $! myHeight
+  liftIO $ writeIORef (eventNodeHeightRef node) $! myHeight
   liftIO $ writeIORef parentsRef $! initialParentState
-  when debugEnabled $ liftIO checkParentCount
+  when debugEnabled $ liftIO $ checkMergeParentCount subscribed
   defer $
     SomeMergeInit $
-      liftIO (readIORef changeSubdRef) >>= \case
+      liftIO (readIORef $ mergeSubscribedChangeSubscription subscribed) >>= \case
         MergeChangeNotSubscribed -> do
           let changeSubscriber = terminalSubscriber $ \patch ->
                 {-# SCC "traverseMergeChange" #-}
@@ -2263,16 +2280,16 @@ genericMergeCheap getParent getInitialSubscribers updateFunc d = Event $ \sub ->
                   deferParentUpdate patch
           SubscribeResult changeSubscription change <- subscribeAndRead (dynamicUpdated d) changeSubscriber
           for_ change deferParentUpdate
-          liftIO $ writeIORef changeSubdRef $ MergeChangeSubscribed changeSubscription
+          liftIO $ writeIORef (mergeSubscribedChangeSubscription subscribed) $ MergeChangeSubscribed changeSubscription
         _ -> pure ()
   let unsubscribeAll = do
-        parents <- readIORef parentsRef
+        parents <- readIORef $ mergeSubscribedParents subscribed
         mapFor_ parents $ unsubscribe . getParent
-        readIORef changeSubdRef >>= \case
+        readIORef (mergeSubscribedChangeSubscription subscribed) >>= \case
           MergeChangeSubscribed changeSubscription -> unsubscribe changeSubscription
           _ -> pure ()
-        writeIORef changeSubdRef MergeChangeUnsubscribed
-  pure $ SubscribeResult (EventSubscription unsubscribeAll (toAny (parentsRef, changeSubdRef)) subscribed) occ
+        writeIORef (mergeSubscribedChangeSubscription subscribed) MergeChangeUnsubscribed
+  pure $ SubscribeResult (EventSubscription unsubscribeAll (toAny subscribed) node) occ
 
 {-# NOINLINE [0] mergeInt #-}
 {-# SPECIALIZE mergeInt :: DynamicS Global (PatchIntMap (Event Global a)) -> Event Global (IntMap a) #-}
@@ -2429,7 +2446,7 @@ runFrame a = SpiderHost $ do
   writeIORef (eventEnvMergeUpdates env) []
   tracePropagate (Proxy :: Proxy x) "Updating merges"
   mergeSubscriptionsToKill <- runEventM $ do
-    subscriptionsToKill <- concat <$> mapM _someMergeUpdate_update mergeUpdates
+    subscriptionsToKill <- concat <$> mapM (\(SomeMergeUpdate update _) -> update) mergeUpdates
     -- Subscribing to a new merge parent coming from a patch can cause new
     -- deferred inits being added, evaluate them:
     runHoldInits (eventEnvHoldInits env) (eventEnvDynInits env) (eventEnvMergeInits env)
@@ -2471,7 +2488,7 @@ runFrame a = SpiderHost $ do
                   InvalidHeight -> True
             when heightChanged $
               subscriberInvalidateHeight (switchSubscribedSubscriber subscribed) myHeight
-  mapM_ _someMergeUpdate_invalidateHeight mergeUpdates
+  for_ mergeUpdates $ \(SomeMergeUpdate _ subscribed) -> invalidateMergeHeightOnParentChange subscribed
   -- Raised coincidences go back to the height of their outer parent.
   forM_ raisedCoincidences $ \(SomeRaisedCoincidence subscribed) ->
     readIORef (coincidenceSubscribedOuterParent subscribed) >>= \case
@@ -2479,7 +2496,7 @@ runFrame a = SpiderHost $ do
       -- Unsubscribed in this frame: it keeps its height.
       Nothing -> pure ()
   runPendingRecalculations env
-  mapM_ _someMergeUpdate_recalculateHeight mergeUpdates
+  for_ mergeUpdates $ \(SomeMergeUpdate _ subscribed) -> recalculateMergeHeight subscribed
   forM_ toReconnect $ \(SomeSwitchSubscribed subscribed) ->
     readIORef (switchSubscribedState subscribed) >>= \case
       SwitchParentUnsubscribed -> pure ()
