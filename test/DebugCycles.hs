@@ -146,17 +146,17 @@ main = hspec $ do
       check $ buildLoop switchLoop01
     xit "throws EventLoopException on mergeLoop" $ do
       check mergeLoop
-    xit "throws EventLoopException on staticLoop01" $ do
+    it "throws EventLoopException on staticLoop01" $ do
       check staticLoop01
-    xit "throws EventLoopException on staticLoop02" $ do
+    it "throws EventLoopException on staticLoop02" $ do
       check staticLoop02
-    xit "throws EventLoopException on buildStaticLoop" $ do
+    it "throws EventLoopException on buildStaticLoop" $ do
       check buildStaticLoop
     xit "throws EventLoopException on coincidenceLoop" $ do
       check coincidenceLoop
     xit "throws EventLoopException on dynLoop" $ do
       check dynLoop
-    xit "throws EventLoopException on buildCoincidenceLoop" $ do
+    it "throws EventLoopException on buildCoincidenceLoop" $ do
       check $ buildLoop coincidenceLoop
   where
     milliseconds = (* 1000)

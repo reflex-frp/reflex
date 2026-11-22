@@ -481,6 +481,14 @@ headE originalE = do
         occ <- liftIO $ readIORef occRef
         pure $ SubscribeResult eventSubscriptionNever occ
 
+-- | Where a 'cacheEvent' or a fan keeps its record. A subscription that finds
+-- 'SubscribingToParent' has come back to the event through a cycle of events,
+-- so it throws 'EventLoopException'.
+data SubscribedRecord r
+  = NotSubscribed
+  | SubscribingToParent
+  | Subscribed {-# UNPACK #-} !(Weak r)
+
 data CacheSubscribed x a
   = CacheSubscribed
   { _cacheSubscribed_subscribers :: {-# UNPACK #-} !(WeakBag (Subscriber x a))
@@ -515,16 +523,16 @@ cacheEventImpl :: forall x a. HasSpiderTimeline x => Event x a -> Event x a
 cacheEventImpl e =
   withStackOneLine $ \callSite -> Event $
     unsafePerformIO $ do
-      mSubscribedRef :: IORef (Maybe (Weak (CacheSubscribed x a)))
-        <- newIORef Nothing
+      recordRef :: IORef (SubscribedRecord (CacheSubscribed x a))
+        <- newIORef NotSubscribed
       pure $ \sub ->
         {-# SCC "cacheEvent" #-}
         do
           liftIO $ printCallSite callSite
-          subscribeCached mSubscribedRef "CacheSubscribed" (build mSubscribedRef) $ \subscribed -> do
+          subscribeCached recordRef "CacheSubscribed" (build recordRef) $ \subscribed -> do
             -- 'lazy' stops GHC <= 9.0 from reboxing subscribed, so that
             -- '_eventSubscription_retained' keeps the key of the weak pointer in
-            -- 'mSubscribedRef' alive:
+            -- 'recordRef' alive:
             let fields = lazy subscribed
             ticket <- liftIO $ WeakBag.insert sub $ _cacheSubscribed_subscribers fields
             occ <- liftIO $ readIORef $ _cacheSubscribed_occurrence fields
@@ -538,7 +546,7 @@ cacheEventImpl e =
                         WeakBag.remove ticket
                         isEmpty <- WeakBag.isEmpty $ _cacheSubscribed_subscribers fields
                         when isEmpty $ do
-                          writeIORef mSubscribedRef Nothing
+                          writeIORef recordRef NotSubscribed
                           unsubscribeParent
                         touch ticket
                     , _eventSubscription_retained = toAny subscribed
@@ -546,11 +554,11 @@ cacheEventImpl e =
                     }
             pure $ SubscribeResult es occ
   where
-    build mSubscribedRef = do
+    build recordRef = do
       nodeId <- liftIO newNodeId
       subscribers <- liftIO WeakBag.empty
       occRef <- liftIO $ newIORef Nothing -- This should never be read prior to being set below
-      let checkNotReleased = checkRecordNotReleased "cacheEvent" mSubscribedRef ((== occRef) . _cacheSubscribed_occurrence)
+      let checkNotReleased = checkRecordNotReleased "cacheEvent" recordRef ((== occRef) . _cacheSubscribed_occurrence)
       SubscribeResult parentSub occ <-
         subscribeAndRead e
           $ debugSubscriber ("cacheEvent" <> showNodeId' nodeId)
@@ -577,29 +585,33 @@ cacheEventImpl e =
 
 {-# INLINE subscribeCached #-}
 subscribeCached
-  :: IORef (Maybe (Weak r))
+  :: IORef (SubscribedRecord r)
   -> String
   -> EventM x r
   -> (r -> EventM x (SubscribeResult x b))
   -> EventM x (SubscribeResult x b)
-subscribeCached weakSubscribedRef debugNote build addSubscriber =
-  liftIO (readIORef weakSubscribedRef >>= maybe (pure Nothing) deRefWeak) >>= maybe buildRecord addSubscriber
+subscribeCached recordRef debugNote build addSubscriber =
+  liftIO (readIORef recordRef) >>= \case
+    NotSubscribed -> buildRecord
+    SubscribingToParent -> liftIO throwSubscriptionLoopException
+    Subscribed weakRecord -> liftIO (deRefWeak weakRecord) >>= maybe buildRecord addSubscriber
   where
     buildRecord = do
+      liftIO $ writeIORef recordRef SubscribingToParent
       subscribed <- build
-      liftIO $ writeIORef weakSubscribedRef . Just =<< mkWeakPtrWithDebug subscribed debugNote
+      liftIO $ writeIORef recordRef . Subscribed =<< mkWeakPtrWithDebug subscribed debugNote
       addSubscriber subscribed
 
 -- | DEBUG_FRAME: fail if a parent notifies a released 'cacheEvent' or fan
 -- record. A finalized weak pointer passes, since we can't tell which it was.
 {-# INLINE checkRecordNotReleased #-}
-checkRecordNotReleased :: String -> IORef (Maybe (Weak r)) -> (r -> Bool) -> IO ()
-checkRecordNotReleased debugNote weakSubscribedRef isThisRecord =
+checkRecordNotReleased :: String -> IORef (SubscribedRecord r) -> (r -> Bool) -> IO ()
+checkRecordNotReleased debugNote recordRef isThisRecord =
   when debugFrame $ do
     released <-
-      readIORef weakSubscribedRef >>= \case
-        Nothing -> pure True
-        Just weakCurrent -> maybe False (not . isThisRecord) <$> deRefWeak weakCurrent
+      readIORef recordRef >>= \case
+        Subscribed weakCurrent -> maybe False (not . isThisRecord) <$> deRefWeak weakCurrent
+        _ -> pure True
     when released $ error $ debugNote <> ": a node notifies the subscriber of a released record"
 
 eventRoot :: (GCompare k, HasSpiderTimeline x) => k a -> Root x k -> Event x a
@@ -626,8 +638,8 @@ atomicModifyIORef'_ ref f = atomicModifyIORef' ref $ \old -> let !new = f old in
 
 {-# INLINE eventFan #-}
 eventFan :: forall x map v a. (HasSpiderTimeline x, IsMap map) => MapKey map a -> Event x (map v) -> Fan x map v -> Event x (v a)
-eventFan !k p (Fan !weakMaybeFanSubscribed) = Event $ \sub ->
-  subscribeCached weakMaybeFanSubscribed "FanSubscribed" build $ \subscribed -> liftIO $ do
+eventFan !k p (Fan !recordRef) = Event $ \sub ->
+  subscribeCached recordRef "FanSubscribed" build $ \subscribed -> liftIO $ do
     let fields = lazy subscribed -- see 'cacheEventImpl' for 'lazy' reason
         subscribersRef = fanSubscribedSubscribers fields
     sub' <- evaluate sub
@@ -646,9 +658,12 @@ eventFan !k p (Fan !weakMaybeFanSubscribed) = Event $ \sub ->
           finalize w
           noKeys <- mapNull <$> readIORef subscribersRef
           when noKeys $ do
-            slotSubscribed <- readIORef weakMaybeFanSubscribed >>= maybe (pure Nothing) deRefWeak
+            slotSubscribed <-
+              readIORef recordRef >>= \case
+                Subscribed weakRecord -> deRefWeak weakRecord
+                _ -> pure Nothing
             for_ slotSubscribed $ \current -> when (fanSubscribedSubscribers current == subscribersRef) $ do
-              writeIORef weakMaybeFanSubscribed Nothing
+              writeIORef recordRef NotSubscribed
               unsubscribe $ fanSubscribedParent fields
           touch sub'
     pure $ SubscribeResult (EventSubscription unsubscribeKey (toAny subscribed) (_eventSubscription_node $ fanSubscribedParent fields)) $ mapLookup k =<< currentOcc
@@ -658,7 +673,7 @@ eventFan !k p (Fan !weakMaybeFanSubscribed) = Event $ \sub ->
       subscribersRef <- liftIO $ newIORef mapEmpty
       nextIdRef <- liftIO $ newIORef 0
       occRef <- liftIO $ newIORef Nothing
-      let checkNotReleased = checkRecordNotReleased "fan" weakMaybeFanSubscribed ((== subscribersRef) . fanSubscribedSubscribers)
+      let checkNotReleased = checkRecordNotReleased "fan" recordRef ((== subscribersRef) . fanSubscribedSubscribers)
       SubscribeResult parentSub parentOcc <-
         subscribeAndRead p
           $ debugSubscriber ("SubscriberFan " <> showNodeId' nodeId)
@@ -1325,7 +1340,7 @@ instance IsMap (IntMapOf a) where
 
 newtype FanSubscribers x v a = FanSubscribers (IntMap (Weak (Subscriber x (v a))))
 
-newtype Fan x map v = Fan (IORef (Maybe (Weak (FanSubscribed x map v))))
+newtype Fan x map v = Fan (IORef (SubscribedRecord (FanSubscribed x map v)))
 
 -- We don't re-use WeakBag in Fan so that we can get atomic modification of the entire 'fanSubscribedSubscribers':
 data FanSubscribed x map v = FanSubscribed
@@ -1338,7 +1353,7 @@ data FanSubscribed x map v = FanSubscribed
 
 {-# INLINE newFan #-}
 newFan :: IO (Fan x map v)
-newFan = Fan <$> newIORef Nothing
+newFan = Fan <$> newIORef NotSubscribed
 
 data SwitchSubscribed x a
   = SwitchSubscribed
@@ -1820,6 +1835,9 @@ throwEventLoopException subscribed = do
   stacks <- forM nodesInvolvedInCycle eventNodeWhoCreated
   throwIO (EventLoopException stacks)
 
+throwSubscriptionLoopException :: IO a
+throwSubscriptionLoopException = throwIO (EventLoopException [])
+
 #else
 
 data EventLoopException = EventLoopException
@@ -1831,6 +1849,9 @@ instance Show EventLoopException where
 
 throwEventLoopException :: EventNode x -> IO a
 throwEventLoopException _ = throwIO EventLoopException
+
+throwSubscriptionLoopException :: IO a
+throwSubscriptionLoopException = throwIO EventLoopException
 
 #endif
 
