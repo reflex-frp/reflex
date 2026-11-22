@@ -25,6 +25,7 @@ The goal of this release is to bring hosts closer to Reflex's denotational model
 * `runHeadlessApp` now returns at the instant the shutdown event occurs. It used to keep going until no `performEvent` actions were left ([#547](https://github.com/reflex-frp/reflex/pull/547)).
 * `hostPerformEventT`: `performEvent` used to do nothing for occurrences at the instant `hostPerformEventT` runs its argument, like the occurrence of `now`. These actions now run, and their results occur at the next instant ([#547](https://github.com/reflex-frp/reflex/pull/547)).
 * Spider's `subscribeEvent` used to miss an occurrence at the instant it subscribes, like the occurrence of `now` ([#547](https://github.com/reflex-frp/reflex/pull/547)).
+* `DynamicWriterT`'s traversals with moves, like `traverseDMapWithKeyWithAdjustWithMove` and `mapMapWithAdjustWithMove`, lost changes of the children's written values in frames where the patch didn't insert, delete or move a key.
 
 ### Improvements
 

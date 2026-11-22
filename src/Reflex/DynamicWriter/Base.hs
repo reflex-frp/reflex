@@ -73,12 +73,13 @@ mergeIntDynIncremental a = unsafeBuildIncremental (mapM (sample . current) =<< s
     addedAndRemovedValues = flip pushAlways (updatedIncremental a) $ \(PatchIntMap m) -> PatchIntMap <$> mapM (mapM (sample . current)) m
 
 mergeDynIncrementalWithMove :: forall t k v. (Reflex t, Ord k) => Incremental t (PatchMapWithMove k (Dynamic t v)) -> Incremental t (PatchMapWithMove k v)
-mergeDynIncrementalWithMove a = unsafeBuildIncremental (mapM (sample . current) =<< sample (currentIncremental a)) $ alignWith f addedAndRemovedValues changedValues
+mergeDynIncrementalWithMove a = unsafeBuildIncremental (mapM (sample . current) =<< sample (currentIncremental a)) $ alignWith addChangedValues addedAndRemovedValues changedValues
   where
     changedValues = mergeMapIncrementalWithMove $ mapIncrementalMapValues updated a
     addedAndRemovedValues = flip pushAlways (updatedIncremental a) $ fmap unsafePatchMapWithMove . mapM (mapM (sample . current)) . unPatchMapWithMove
-    f :: These (PatchMapWithMove k v) (Map k v) -> PatchMapWithMove k v
-    f x =
+    -- changedValues has the keys from before the patch.
+    addChangedValues :: These (PatchMapWithMove k v) (Map k v) -> PatchMapWithMove k v
+    addChangedValues x =
       unsafePatchMapWithMove $
         let (p, changed) = case x of
               This p_ -> (unPatchMapWithMove p_, mempty)
@@ -93,7 +94,8 @@ mergeDynIncrementalWithMove a = unsafeBuildIncremental (mapM (sample . current) 
                   modify (k :)
                   return $ MapWithMove.From_Insert v
             noLongerMovedMap = Map.fromList $ fmap (,()) noLongerMoved
-        in Map.differenceWith (\e _ -> Just $ MapWithMove.nodeInfoSetTo Nothing e) pWithNewVals noLongerMovedMap -- TODO: Check if any in the second map are not covered?
+            changesAtUnpatchedKeys = (\v -> MapWithMove.NodeInfo (MapWithMove.From_Insert v) Nothing) <$> Map.difference changed p
+        in Map.differenceWith (\e _ -> Just $ MapWithMove.nodeInfoSetTo Nothing e) pWithNewVals noLongerMovedMap <> changesAtUnpatchedKeys
 
 -- | A basic implementation of 'DynamicWriter'.
 newtype DynamicWriterT t w m a = DynamicWriterT {unDynamicWriterT :: StateT [Dynamic t w] m a}
