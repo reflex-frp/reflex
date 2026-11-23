@@ -32,7 +32,7 @@ main =
   defaultMain $
     testGroup
       "hostTriggerChecks"
-      [ expectFailBecause "a RootTrigger holds the subscriber bag it was created with" triggerKeptAcrossTeardownReachesNewSubscribers
+      [ triggerKeptAcrossTeardownReachesNewSubscribers
       , expectFailBecause "the host can't fire a root whose trigger ref is empty" coincidenceOfRootWithoutSubscribers
       , coincidenceOfRootWithSubscriber
       , coincidenceOfRootFiredThroughKeptTrigger

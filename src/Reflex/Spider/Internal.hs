@@ -1663,7 +1663,7 @@ coincidenceUncachedImpl outer = Event $ \sub -> do
 -- 'runHostFrameFireAndRead', after the build and hold-init phases.
 propagateAndRead :: forall x b. HasSpiderTimeline x => [DSum (RootTrigger x) Identity] -> EventM x b -> EventM x b
 propagateAndRead roots after = do
-  forM_ roots $ \(RootTrigger (_, occRef, k) :=> a) -> do
+  forM_ roots $ \(RootTrigger occRef _ k :=> a) -> do
     occBefore <- liftIO $ do
       occBefore <- readIORef occRef
       when debugFrame
@@ -1672,8 +1672,11 @@ propagateAndRead roots after = do
       writeIORef occRef $! DMap.insert k a occBefore
       return occBefore
     when (DMap.null occBefore) $ scheduleRootClear occRef
-  forM_ roots $ \(RootTrigger (subscribersRef, _, _) :=> Identity a) ->
-    propagate a subscribersRef
+  forM_ roots $ \(RootTrigger _ subscribedRef k :=> Identity a) -> do
+    subscribed <- liftIO $ do
+      entry <- DMap.lookup k <$> readIORef subscribedRef
+      maybe (pure Nothing) (deRefWeak . rootKeySubscribed) entry
+    for_ subscribed $ propagate a . rootSubscribedSubscribers
   delayedRef <- asksEventEnv eventEnvDelayedMerges
   let go = do
         delayed <- liftIO $ readIORef delayedRef
@@ -1898,7 +1901,7 @@ subscribeAndReadRoot k r sub = do
         for_ entry $ runRootKeyTeardown (rootSubscribed r) . rootKeyTeardown
         subscribers <- WeakBag.empty
         tracePropagate (Proxy :: Proxy x) "subscribeAndReadRoot: calling rootInit"
-        teardown <- rootInit r k $ RootTrigger (subscribers, rootOccurrence r, k)
+        teardown <- rootInit r k $ RootTrigger (rootOccurrence r) (rootSubscribed r) k
         nid <- newNodeId
         let !subscribed =
               RootSubscribed
@@ -2776,7 +2779,6 @@ instance HasSpiderTimeline x => Reflex.Class.MonadHold (SpiderTimeline x) (Refle
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadSubscribeEvent (SpiderTimeline x) (SpiderHostFrame x) where
   {-# INLINEABLE subscribeEvent #-}
   subscribeEvent e = SpiderHostFrame $ do
-    -- TODO: Unsubscribe eventually (manually and/or with weak ref)
     val <- liftIO $ newIORef Nothing
     let recordOccurrence = setOccurrence "subscribeEvent" val
     SubscribeResult subscription occ <- subscribeAndRead (unSpiderEvent e) $ terminalSubscriber recordOccurrence
@@ -2933,7 +2935,8 @@ instance HasSpiderTimeline x => R.Reflex (SpiderTimeline x) where
   {-# INLINE fanInt #-}
   fanInt e = R.EventSelectorInt $ SpiderEvent . selectInt (fanInt (unSpiderEvent e))
 
-data RootTrigger x a = forall k. GCompare k => RootTrigger (WeakBag (Subscriber x a), IORef (DMap k Identity), k a)
+data RootTrigger x a
+  = forall k. GCompare k => RootTrigger !(IORef (DMap k Identity)) !(IORef (DMap k (RootKey x))) !(k a)
 
 data SpiderEventHandle x a = SpiderEventHandle
   { spiderEventHandleSubscription :: EventSubscription x
