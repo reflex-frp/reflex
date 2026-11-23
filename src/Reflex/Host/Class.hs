@@ -105,8 +105,7 @@ class (Applicative m, Monad m) => MonadReflexCreateTrigger t m | m -> t where
   -- After this is done, the callback function must return an accompanying
   -- teardown action.
   --
-  -- Any time between setup and teardown the trigger can be used to fire the
-  -- event, by passing it to 'fireEventsAndRead'.
+  -- The trigger fires the event when passed to 'fireEventsAndRead'.
   --
   -- Note: An event may be set up multiple times. So after the teardown action
   -- is executed, the event may still be set up again in the future. Also, the
