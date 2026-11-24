@@ -1663,16 +1663,15 @@ coincidenceUncachedImpl outer = Event $ \sub -> do
 -- 'runHostFrameFireAndRead', after the build and hold-init phases.
 propagateAndRead :: forall x b. HasSpiderTimeline x => [DSum (RootTrigger x) Identity] -> EventM x b -> EventM x b
 propagateAndRead roots after = do
-  forM_ roots $ \(RootTrigger occRef _ k :=> a) -> do
+  forM_ roots $ \(RootTrigger occRef subscribedRef k :=> occurrence@(Identity a)) -> do
     occBefore <- liftIO $ do
       occBefore <- readIORef occRef
       when debugFrame
         $ debugOccurrence "propagateAndRead: one trigger fired twice in one frame"
         $ DMap.lookup k occBefore
-      writeIORef occRef $! DMap.insert k a occBefore
+      writeIORef occRef $! DMap.insert k occurrence occBefore
       return occBefore
     when (DMap.null occBefore) $ scheduleRootClear occRef
-  forM_ roots $ \(RootTrigger _ subscribedRef k :=> Identity a) -> do
     subscribed <- liftIO $ do
       entry <- DMap.lookup k <$> readIORef subscribedRef
       maybe (pure Nothing) (deRefWeak . rootKeySubscribed) entry

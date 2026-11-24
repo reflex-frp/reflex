@@ -262,6 +262,16 @@ testCases =
           ]
       mergeMapIncrementalWithMove
         <$> holdIncremental (Map.singleton (0 :: Int) lo) patches
+  , testE' "mergeWithMove-coincidence-of-root-fired-later" [(2, Map.fromList [(1, ())])] $ do
+      -- 'plan' puts the event planned last first in the frame's trigger list,
+      -- so outer fires before inner in frame 1.
+      inner <- plan [(1, ())]
+      outer <- plan [(1, ())]
+      source <- plan [(2, ())]
+      -- A root's trigger only exists while the root has a subscriber.
+      _ <- hold () inner
+      mergeMapIncrementalWithMove
+        <$> holdIncremental (Map.singleton (0 :: Int) source) (coincidence ((moveMapKey 0 1 <$ inner) <$ outer))
   , testB' "holdWhileFiring" [(0, "x"), (1, "x"), (2, "a"), (3, "a"), (4, "a"), (5, "a"), (6, "a"), (7, "a"), (8, "a"), (9, "a")] $ do
       e <- events1
       eo <- headE e
