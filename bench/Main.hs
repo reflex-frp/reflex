@@ -14,12 +14,14 @@ import Control.Exception (evaluate)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.Identity
+import Control.Monad.Primitive (touch)
 import Criterion.Main
 import Data.Dependent.Map (DMap)
 import qualified Data.Dependent.Map as DMap
 import Data.Dependent.Sum
 import Data.Functor.Misc
 import Data.IORef
+import Data.Traversable (for)
 
 import Reflex
 import Reflex.Host.Class
@@ -99,6 +101,16 @@ micros =
           Just key <- liftIO (readIORef (firstTrigger triggers))
           fireEvents [key :=> Identity (42 :: Int)]
       )
+  , withSetupWHNF
+      "fireEventsAndRead(head/fan10000)"
+      (setupFan 10000)
+      ( \(firstKeyHandle, otherKeyHandles, firstKeyTrigger) -> do
+          firstKeyOccurrence <- fireAndRead firstKeyTrigger (42 :: Int) firstKeyHandle
+          -- Collecting the other keys' handles would tear their keys down and
+          -- shrink the root's DMap.
+          liftIO (touch otherKeyHandles)
+          pure firstKeyOccurrence
+      )
   , withSetupWHNF "hold" newEventWithTriggerRef $ \(ev, _) -> runHostFrame (hold (42 :: Int) ev)
   , withSetupWHNF "sample" (newEventWithTriggerRef >>= runHostFrame . hold (42 :: Int) . fst) (runHostFrame . sample)
   , withSetupWHNF "headE" newEventWithTriggerRef $ \(ev, _) -> runHostFrame (headE ev)
@@ -120,6 +132,25 @@ setupMerge num = do
 firstTrigger :: [trigger] -> trigger
 firstTrigger (trigger : _) = trigger
 firstTrigger [] = error "firstTrigger: setupMerge created no events"
+
+setupFan
+  :: Int
+  -> SpiderHost
+       Global
+       ( EventHandle (SpiderTimeline Global) Int
+       , [EventHandle (SpiderTimeline Global) Int]
+       , IORef (Maybe (EventTrigger Spider Int))
+       )
+setupFan numKeys = do
+  firstKeyTrigger <- liftIO (newIORef Nothing)
+  (selector :: EventSelector (SpiderTimeline Global) (Const2 Int Int)) <-
+    newFanEventWithTrigger $ \(Const2 i) trigger -> do
+      when (i == 0) $ writeIORef firstKeyTrigger (Just trigger)
+      pure (pure ())
+  runHostFrame $ do
+    firstKeyHandle <- subscribeEvent (select selector (Const2 0))
+    otherKeyHandles <- for [1 .. numKeys - 1] $ \i -> subscribeEvent (select selector (Const2 i))
+    pure (firstKeyHandle, otherKeyHandles, firstKeyTrigger)
 
 subscribeMergeBuild :: Int -> Benchmarkable
 subscribeMergeBuild n = perRunEnv (WHNF . fst <$> runSpiderHost (setupMerge n)) $

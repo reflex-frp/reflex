@@ -512,6 +512,7 @@ benchmark spider-bench
       , dependent-sum
       , ref-tf
       , mtl
+      , primitive
       , reflex
       , split
       , stm
