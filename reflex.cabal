@@ -252,6 +252,23 @@ test-suite EventWriterT
     if flag(split-these)
         build-depends: these-lens
 
+test-suite DynamicWriterT
+    type:             exitcode-stdio-1.0
+    main-is:          DynamicWriterT.hs
+    hs-source-dirs:   test
+    other-modules:    Test.Run
+    default-language: Haskell2010
+    build-depends:
+        base >= 4.11 && < 4.23
+      , containers
+      , dependent-sum
+      , patch
+      , reflex
+      , ref-tf
+      , tasty
+      , tasty-hunit
+      , these
+
 test-suite DebugCycles
     type:             exitcode-stdio-1.0
     main-is:          DebugCycles.hs
