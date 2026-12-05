@@ -247,7 +247,6 @@ test-suite EventWriterT
       , lens
       , these
       , reflex
-      , ref-tf
 
     if flag(split-these)
         build-depends: these-lens
@@ -264,7 +263,6 @@ test-suite DynamicWriterT
       , dependent-sum
       , patch
       , reflex
-      , ref-tf
       , tasty
       , tasty-hunit
       , these
@@ -284,7 +282,6 @@ test-suite DebugCycles
       , lens
       , these
       , reflex
-      , ref-tf
       , witherable
 
     if flag(split-these)
@@ -312,7 +309,6 @@ test-suite RequesterT
       , dependent-sum
       , lens
       , mtl
-      , ref-tf
       , reflex
       , text
       , these
@@ -340,7 +336,6 @@ test-suite Adjustable
       , containers
       , dependent-sum
       , reflex
-      , ref-tf
       , these
 
 test-suite QueryT
@@ -418,7 +413,6 @@ test-suite rootCleanup
       , dependent-sum
       , mtl
       , reflex
-      , ref-tf
       , these
 
 test-suite runHostFrame
@@ -458,7 +452,6 @@ test-suite behaviorLeak
         base >= 4.11 && < 4.23
       , dependent-sum
       , reflex
-      , ref-tf
       , primitive
 
 test-suite collectedSubscriber
@@ -488,7 +481,6 @@ test-suite hostTriggerChecks
       , ref-tf
       , reflex
       , tasty
-      , tasty-expected-failure
       , tasty-hunit
     other-modules:
 

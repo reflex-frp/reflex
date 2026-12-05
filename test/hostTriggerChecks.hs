@@ -17,7 +17,6 @@ import Data.Maybe (catMaybes, isNothing)
 import System.Mem (performMajorGC)
 import System.Mem.Weak (mkWeakPtr)
 import Test.Tasty (TestTree, defaultMain, testGroup)
-import Test.Tasty.ExpectedFailure (expectFailBecause)
 import Test.Tasty.HUnit
 
 import Reflex
@@ -33,7 +32,7 @@ main =
     testGroup
       "hostTriggerChecks"
       [ triggerKeptAcrossTeardownReachesNewSubscribers
-      , expectFailBecause "the host can't fire a root whose trigger ref is empty" coincidenceOfRootWithoutSubscribers
+      , coincidenceOfRootWithoutSubscribers
       , coincidenceOfRootWithSubscriber
       , coincidenceOfRootFiredThroughKeptTrigger
       , droppedEventHandleTearsDownRoot
@@ -43,7 +42,7 @@ triggerKeptAcrossTeardownReachesNewSubscribers :: TestTree
 triggerKeptAcrossTeardownReachesNewSubscribers =
   testCase "a trigger kept from before a teardown reaches the root's new subscribers" $ do
     (torndown, occurrence) <- runSpiderHost $ do
-      (e, triggerRef) <- newEventWithTriggerRef
+      (e, triggerRef) <- newLazyEventWithTriggerRef
       keptTrigger <- triggerOfShortSubscription e triggerRef
       liftIO collectAndSettle
       torndown <- isNothing <$> readRef triggerRef
@@ -58,24 +57,20 @@ triggerKeptAcrossTeardownReachesNewSubscribers =
 -- triggers in one frame can run into this.
 coincidenceOfRootWithoutSubscribers :: TestTree
 coincidenceOfRootWithoutSubscribers =
-  testCase "coincidence of a root that has no subscriber when the host reads its trigger ref" $ do
-    (innerTriggerRefWasEmpty, occurrence) <- runSpiderHost $ do
-      (outer, outerTriggerRef) <- newEventWithTriggerRef
-      (inner, innerTriggerRef) <- newEventWithTriggerRef
+  testCase "coincidence of a root that has no subscriber before the frame" $ do
+    occurrence <- runSpiderHost $ do
+      (outer, outerTrigger) <- newEventAndTrigger
+      (inner, innerTrigger) <- newEventAndTrigger
       handle <- runHostFrame $ subscribeEvent $ coincidence (inner <$ outer)
-      outerTrigger <- readRef outerTriggerRef
-      innerTrigger <- readRef innerTriggerRef
-      occurrence <- fireOuterAndInner handle outerTrigger innerTrigger
-      pure (isNothing innerTrigger, occurrence)
-    assertBool "inner's trigger ref is empty before the frame" innerTriggerRefWasEmpty
+      fireOuterAndInner handle (Just outerTrigger) (Just innerTrigger)
     assertEqual "occurrence of the coincidence" (Just 2) occurrence
 
 coincidenceOfRootWithSubscriber :: TestTree
 coincidenceOfRootWithSubscriber =
   testCase "coincidence of a root that has a subscriber when the host reads its trigger ref" $ do
     occurrence <- runSpiderHost $ do
-      (outer, outerTriggerRef) <- newEventWithTriggerRef
-      (inner, innerTriggerRef) <- newEventWithTriggerRef
+      (outer, outerTriggerRef) <- newLazyEventWithTriggerRef
+      (inner, innerTriggerRef) <- newLazyEventWithTriggerRef
       (innerHandle, handle) <- runHostFrame $ (,) <$> subscribeEvent inner <*> subscribeEvent (coincidence (inner <$ outer))
       outerTrigger <- readRef outerTriggerRef
       innerTrigger <- readRef innerTriggerRef
@@ -88,8 +83,8 @@ coincidenceOfRootFiredThroughKeptTrigger :: TestTree
 coincidenceOfRootFiredThroughKeptTrigger =
   testCase "coincidence of a root fired through a trigger kept from before its teardown" $ do
     (torndown, occurrence) <- runSpiderHost $ do
-      (outer, outerTriggerRef) <- newEventWithTriggerRef
-      (inner, innerTriggerRef) <- newEventWithTriggerRef
+      (outer, outerTriggerRef) <- newLazyEventWithTriggerRef
+      (inner, innerTriggerRef) <- newLazyEventWithTriggerRef
       keptInnerTrigger <- triggerOfShortSubscription inner innerTriggerRef
       liftIO collectAndSettle
       torndown <- isNothing <$> readRef innerTriggerRef
@@ -105,7 +100,7 @@ droppedEventHandleTearsDownRoot =
   testCase "dropping the only event handle runs the root's teardown" $ do
     setUpCount <- newIORef (0 :: Int)
     countWhileSubscribed <- runSpiderHost $ do
-      e <- newEventWithTrigger $ \_ -> do
+      (e, _) <- newEventWithTrigger $ \_ -> do
         modifyIORef' setUpCount succ
         pure $ modifyIORef' setUpCount pred
       subscribeAndDropHandle e
@@ -114,6 +109,16 @@ droppedEventHandleTearsDownRoot =
     countAfterCollection <- readIORef setUpCount
     assertEqual "set-up count with a live handle" 1 countWhileSubscribed
     assertEqual "set-up count after the handle is collected" 0 countAfterCollection
+
+-- | A root whose setup writes its trigger to the ref and whose teardown
+-- empties the ref.
+newLazyEventWithTriggerRef :: SpiderHost Global (Event T Int, TriggerRef Int)
+newLazyEventWithTriggerRef = do
+  triggerRef <- liftIO $ newIORef Nothing
+  (e, _) <- newEventWithTrigger $ \trigger -> do
+    writeIORef triggerRef (Just trigger)
+    pure $ writeIORef triggerRef Nothing
+  pure (e, triggerRef)
 
 {-# NOINLINE subscribeAndDropHandle #-}
 subscribeAndDropHandle :: Event T Int -> SpiderHost Global ()

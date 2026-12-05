@@ -258,10 +258,12 @@ instance MonadRef m => MonadRef (ProfiledM m) where
   writeRef r = lift . writeRef r
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger (ProfiledTimeline t) (ProfiledM m) where
-  newEventWithTrigger = lift . fmap coerce . newEventWithTrigger
+  newEventWithTrigger f = do
+    (e, trigger) <- lift $ newEventWithTrigger f
+    return (coerce e, trigger)
   newFanEventWithTrigger f = do
-    es <- lift $ newFanEventWithTrigger f
-    return $ EventSelector $ \k -> coerce $ select es k
+    (es, triggers) <- lift $ newFanEventWithTrigger f
+    return (EventSelector $ \k -> coerce $ select es k, TriggerSelector (selectTrigger triggers))
 
 instance MonadReader r m => MonadReader r (ProfiledM m) where
   ask = lift ask

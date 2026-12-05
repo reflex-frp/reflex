@@ -2802,16 +2802,20 @@ instance HasSpiderTimeline x => Reflex.Host.Class.MonadReadEvent (SpiderTimeline
     return result
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexCreateTrigger (SpiderTimeline x) (SpiderHost x) where
-  newEventWithTrigger = SpiderHost . fmap SpiderEvent . newEventWithTriggerIO
+  newEventWithTrigger f = SpiderHost $ do
+    (e, trigger) <- newEventWithTriggerIO f
+    return (SpiderEvent e, trigger)
   newFanEventWithTrigger f = SpiderHost $ do
-    es <- newFanEventWithTriggerIO f
-    return $ Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es
+    (es, triggers) <- newFanEventWithTriggerIO f
+    return (Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es, triggers)
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexCreateTrigger (SpiderTimeline x) (SpiderHostFrame x) where
-  newEventWithTrigger = SpiderHostFrame . EventM . liftIO . fmap SpiderEvent . newEventWithTriggerIO
+  newEventWithTrigger f = SpiderHostFrame $ EventM $ liftIO $ do
+    (e, trigger) <- newEventWithTriggerIO f
+    return (SpiderEvent e, trigger)
   newFanEventWithTrigger f = SpiderHostFrame $ EventM $ liftIO $ do
-    es <- newFanEventWithTriggerIO f
-    return $ Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es
+    (es, triggers) <- newFanEventWithTriggerIO f
+    return (Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es, triggers)
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexHost (SpiderTimeline x) (SpiderHost x) where
   {-# SPECIALIZE instance Reflex.Host.Class.MonadReflexHost (SpiderTimeline Global) (SpiderHost Global) #-}
@@ -2992,12 +2996,15 @@ instance Monad (SpiderHostFrame x) where
   fail s = SpiderHostFrame $ fail s
 #endif
 
-newEventWithTriggerIO :: forall x a. HasSpiderTimeline x => (RootTrigger x a -> IO (IO ())) -> IO (Event x a)
+newEventWithTriggerIO :: forall x a. HasSpiderTimeline x => (RootTrigger x a -> IO (IO ())) -> IO (Event x a, RootTrigger x a)
 newEventWithTriggerIO f = do
-  es <- newFanEventWithTriggerIO $ \Refl -> f
-  return $ select es Refl
+  (es, triggers) <- newFanEventWithTriggerIO $ \Refl -> f
+  return (select es Refl, Reflex.Host.Class.selectTrigger triggers Refl)
 
-newFanEventWithTriggerIO :: (HasSpiderTimeline x, GCompare k) => (forall a. k a -> RootTrigger x a -> IO (IO ())) -> IO (EventSelector x k)
+newFanEventWithTriggerIO
+  :: (HasSpiderTimeline x, GCompare k)
+  => (forall a. k a -> RootTrigger x a -> IO (IO ()))
+  -> IO (EventSelector x k, Reflex.Host.Class.TriggerSelector (SpiderTimeline x) k)
 newFanEventWithTriggerIO f = do
   occRef <- newIORef DMap.empty
   subscribedRef <- newIORef DMap.empty
@@ -3009,7 +3016,7 @@ newFanEventWithTriggerIO f = do
           , rootInit = f
           , rootNode = node
           }
-  return $ EventSelector $ \k -> eventRoot k r
+  return (EventSelector $ \k -> eventRoot k r, Reflex.Host.Class.TriggerSelector $ RootTrigger occRef subscribedRef)
 
 newtype ReadPhase x a = ReadPhase (EventM x a) deriving (Applicative, Functor, Monad, MonadFix)
 

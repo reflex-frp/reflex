@@ -161,10 +161,7 @@ instance ReflexHost t => MonadReflexCreateTrigger t (PerformEventT t m) where
 {-# INLINEABLE hostPerformEventTAndRead #-}
 hostPerformEventTAndRead
   :: forall t m a b acc0 stop0
-   . ( MonadReflexHost t m
-     , MonadRef m
-     , Ref m ~ Ref IO
-     )
+   . MonadReflexHost t m
   => PerformEventT t m a
   -> (a -> HostFrame t b)
   -- ^ Setup on the t₀ result (e.g. do 'subscribeEvent' here).
@@ -174,7 +171,7 @@ hostPerformEventTAndRead
   -- ^ Perform-loop fold function.
   -> m (a, b, Either stop0 acc0, FireCommand t m)
 hostPerformEventTAndRead builder initialHostFrame seed step0 = do
-  (response, responseTrigger) <- newEventWithTriggerRef
+  (response, responseTrigger) <- newEventAndTrigger
   let readStep
         :: forall stop' acc'
          . EventHandle t (RequesterData (HostFrame t))
@@ -196,10 +193,9 @@ hostPerformEventTAndRead builder initialHostFrame seed step0 = do
       drain _ _ (Right acc, Nothing) = pure $ Right acc
       drain perfHandle step (Right acc, Just toPerform) =
         drain perfHandle step =<< do
-          mrt <- readRef responseTrigger
           hostFrameAndRead
             (traverseRequesterData (fmap Identity) toPerform)
-            (\responses -> pure $ maybe [] (\rt -> [rt :=> Identity responses]) mrt)
+            (\responses -> pure [responseTrigger :=> Identity responses])
             (const (readStep perfHandle step acc))
   (a, b, perfHandle, frame0) <-
     hostFrameAndRead
@@ -225,10 +221,7 @@ hostPerformEventTAndRead builder initialHostFrame seed step0 = do
 {-# INLINEABLE hostPerformEventT #-}
 hostPerformEventT
   :: forall t m a
-   . ( MonadReflexHost t m
-     , MonadRef m
-     , Ref m ~ Ref IO
-     )
+   . MonadReflexHost t m
   => PerformEventT t m a
   -> m (a, FireCommand t m)
 hostPerformEventT builder = do

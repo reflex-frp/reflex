@@ -35,12 +35,10 @@ import Control.Monad.Identity
 import Control.Monad.Ref
 import Control.Monad.State.Strict
 import Data.Dependent.Sum (DSum (..))
-import Data.IORef
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
 import Data.Maybe
 import Data.Monoid
-import Data.Traversable (sequenceA, traverse)
 import System.Mem
 -- Note: this import must come last to silence warnings from AMP
 import Prelude
@@ -52,7 +50,7 @@ import Reflex.TestPlan
 type MonadIORef m = (MonadIO m, MonadRef m, Ref m ~ Ref IO)
 
 data Firing t where
-  Firing :: IORef (Maybe (EventTrigger t a)) -> a -> Firing t
+  Firing :: EventTrigger t a -> a -> Firing t
 
 type Schedule t = IntMap [Firing t]
 
@@ -67,17 +65,17 @@ deriving instance ReflexHost t => MonadSample t (Plan t)
 deriving instance ReflexHost t => MonadHold t (Plan t)
 deriving instance ReflexHost t => MonadFix (Plan t)
 
-instance (ReflexHost t, MonadRef (HostFrame t), Ref (HostFrame t) ~ Ref IO) => TestPlan t (Plan t) where
+instance ReflexHost t => TestPlan t (Plan t) where
   plan occurrences = Plan $ do
-    (e, ref) <- newEventWithTriggerRef
-    modify (IntMap.unionWith mappend (firings ref))
+    (e, trigger) <- newEventAndTrigger
+    modify (IntMap.unionWith mappend (firings trigger))
     return e
     where
-      firings ref = IntMap.fromList (makeFiring ref <$> occurrences)
-      makeFiring ref (t, a) = (fromIntegral t, [Firing ref a])
+      firings trigger = IntMap.fromList (makeFiring trigger <$> occurrences)
+      makeFiring trigger (t, a) = (fromIntegral t, [Firing trigger a])
 
-firingTrigger :: (ReflexHost t, MonadIO m) => Firing t -> m (Maybe (DSum (EventTrigger t) Identity))
-firingTrigger (Firing ref a) = liftIO $ fmap (:=> Identity a) <$> readIORef ref
+firingTrigger :: Firing t -> DSum (EventTrigger t) Identity
+firingTrigger (Firing trigger a) = trigger :=> Identity a
 
 runPlan :: MonadReflexHost t m => Plan t a -> m (a, Schedule t)
 runPlan (Plan p) = runHostFrame $ runStateT p mempty
@@ -109,8 +107,7 @@ readSchedule_ schedule readResult = mapM_ (uncurry $ triggerFrame readResult) $ 
 
 triggerFrame :: (MonadReflexHost t m, MonadIORef m, NFData a) => ReadPhase m a -> Int -> [Firing t] -> m a
 triggerFrame readResult _ occs = do
-  triggers <- catMaybes <$> traverse firingTrigger occs
-  liftIO . evaluate . force =<< fireEventsAndRead triggers readResult
+  liftIO . evaluate . force =<< fireEventsAndRead (map firingTrigger occs) readResult
 
 readEvent' :: MonadReadEvent t m => EventHandle t a -> m (Maybe a)
 readEvent' = readEvent >=> sequenceA
@@ -130,7 +127,7 @@ runTest build readResult = do
   (s, a, frame0) <-
     hostFrameAndRead
       build
-      (\(s, _) -> catMaybes <$> traverse firingTrigger (IntMap.findWithDefault [] 0 s))
+      (\(s, _) -> pure $ map firingTrigger (IntMap.findWithDefault [] 0 s))
       (\(s, a) -> do v <- readResult a; pure (s, a, v))
   frame0' <- liftIO . evaluate . force $ frame0
   rest <- testScheduleRest s (readResult a)

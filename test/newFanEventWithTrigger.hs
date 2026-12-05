@@ -26,7 +26,7 @@ main =
       [ testCase "two keys fired in one frame both occur" $ do
           occurrences <- runSpiderHost $ do
             triggersRef <- liftIO $ newIORef (Map.empty :: Map.Map Int (EventTrigger Spider Int))
-            selector <- newFanEventWithTrigger $ \(Const2 key) trigger -> do
+            (selector, _) <- newFanEventWithTrigger $ \(Const2 key) trigger -> do
               modifyIORef' triggersRef $ Map.insert key trigger
               pure $ modifyIORef' triggersRef $ Map.delete key
             (handle1, handle2) <-
