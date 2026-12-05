@@ -15,9 +15,7 @@ import Control.Monad.Primitive (PrimMonad)
 import Control.Monad.Ref (MonadRef, Ref)
 import Data.Dependent.Sum (DSum (..), (==>))
 import Data.Foldable (for_)
-import Data.IORef (IORef, readIORef)
-import Data.Maybe (catMaybes)
-import Data.Traversable (for)
+import Data.IORef (IORef)
 
 import Reflex
 import Reflex.Host.Class
@@ -81,11 +79,8 @@ runHeadlessApp guest =
       -- Main loop: block for the next external event, fire it, perform the effects
       -- aborting the moment the shutdown 'Event' occurs.
       Right () -> fix $ \loop -> do
-        ers <- liftIO $ readChan events
-        mes <- liftIO $
-          for ers $ \(EventTriggerRef er :=> TriggerInvocation a _) -> do
-            me <- readIORef er
-            pure $ fmap (==> a) me
-        mExit <- runFireCommandAndRead fc (catMaybes mes) () (untilShutdown shutdownEventHandle)
-        liftIO $ for_ ers $ \(_ :=> TriggerInvocation _ cb) -> cb
+        invocations <- liftIO $ readChan events
+        let occurrences = [trigger ==> a | trigger :=> TriggerInvocation a _ <- invocations]
+        mExit <- runFireCommandAndRead fc occurrences () (untilShutdown shutdownEventHandle)
+        liftIO $ for_ invocations $ \(_ :=> TriggerInvocation _ cb) -> cb
         either pure (const loop) mExit

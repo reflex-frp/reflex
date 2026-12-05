@@ -8,7 +8,6 @@
 {-# LANGUAGE RoleAnnotations #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 
 -- | This module provides the interface for hosting 'Reflex' engines.  This
@@ -19,19 +18,16 @@ module Reflex.Host.Class
   , MonadSubscribeEvent (..)
   , MonadReadEvent (..)
   , MonadReflexCreateTrigger (..)
+  , TriggerSelector (..)
+  , newEventAndTrigger
   , MonadReflexHost (..)
   , fireEventsAndRead
   , runHostFrame
   , fireEvents
-  , newEventWithTriggerRef
-  , fireEventRef
-  , fireEventRefAndRead
   ) where
 
 import Control.Monad.Fix
-import Control.Monad.IO.Class (MonadIO)
 import Control.Monad.Identity
-import Control.Monad.Ref
 import Control.Monad.Trans
 import Control.Monad.Trans.Cont (ContT)
 import Control.Monad.Trans.Except (ExceptT)
@@ -95,24 +91,39 @@ class (ReflexHost t, Applicative m, Monad m) => MonadReadEvent t m | m -> t wher
   -- This function is normally used in the calllback for 'fireEventsAndRead'.
   readEvent :: EventHandle t a -> m (Maybe (m a))
 
--- | A monad where new events feed from external sources can be created.
+-- | A monad where new events fed from external sources can be created.
 class (Applicative m, Monad m) => MonadReflexCreateTrigger t m | m -> t where
-  -- | Creates a root 'Event' (one that is not based on any other event).
+  -- | Creates a root 'Event' (one that is not based on any other event) and its
+  -- trigger. The trigger makes the event occur in a frame created with
+  -- 'hostFrameAndRead' or a function derived from it.
   --
-  -- When a subscriber first subscribes to an event (building another event that
-  -- depends on the subscription) the given callback function is run and passed
-  -- a trigger. The callback function can then set up the event source in IO.
-  -- After this is done, the callback function must return an accompanying
-  -- teardown action.
+  -- When the event might start influencing the behavior of the program (i.e.
+  -- when it is "subscribed to" in implementation parlance), the given setup
+  -- callback runs so that the event source can be started. (The trigger is
+  -- passed to the setup callback again for convenience, to avoid having to use
+  -- 'mfix'.)
   --
-  -- The trigger fires the event when passed to 'fireEventsAndRead'.
+  -- The callback returns a teardown action, which /might/ run when the event no
+  -- longer influences the program (i.e. after the last subscriber is gone). The
+  -- event can be set up again after a teardown. A teardown always finished
+  -- before the next setup runs.
   --
-  -- Note: An event may be set up multiple times. So after the teardown action
-  -- is executed, the event may still be set up again in the future. Also, the
-  -- setup and teardown actions must not run a frame.
-  newEventWithTrigger :: (EventTrigger t a -> IO (IO ())) -> m (Event t a)
+  -- Setup and teardown must not run a frame.
+  newEventWithTrigger :: (EventTrigger t a -> IO (IO ())) -> m (Event t a, EventTrigger t a)
 
-  newFanEventWithTrigger :: GCompare k => (forall a. k a -> EventTrigger t a -> IO (IO ())) -> m (EventSelector t k)
+  -- | Like 'newEventWithTrigger', for an event with a key. Each key is set up
+  -- and torn down separately.
+  newFanEventWithTrigger
+    :: GCompare k
+    => (forall a. k a -> EventTrigger t a -> IO (IO ()))
+    -> m (EventSelector t k, TriggerSelector t k)
+
+-- | The triggers of a root created by 'newFanEventWithTrigger'.
+newtype TriggerSelector t k = TriggerSelector {selectTrigger :: forall a. k a -> EventTrigger t a}
+
+-- | Creates a root 'Event' without a setup callback.
+newEventAndTrigger :: MonadReflexCreateTrigger t m => m (Event t a, EventTrigger t a)
+newEventAndTrigger = newEventWithTrigger $ \_ -> pure (pure ())
 
 -- | 'MonadReflexHost' designates monads that can run reflex frames.
 class
@@ -184,45 +195,6 @@ runHostFrame hostFrame = hostFrameAndRead hostFrame (const (pure [])) pure
 fireEvents :: MonadReflexHost t m => [DSum (EventTrigger t) Identity] -> m ()
 fireEvents dm = fireEventsAndRead dm $ return ()
 {-# INLINE fireEvents #-}
-
--- | Create a new event and store its trigger in an 'IORef' while it's active.
---
--- An event is only active between the set up (when it's first subscribed to)
--- and the teardown phases (when noboby is subscribing the event anymore).  This
--- function returns an Event and an 'IORef'. As long as the event is active, the
--- 'IORef' will contain 'Just' the event trigger to trigger this event. When the
--- event is not active, the 'IORef' will contain 'Nothing'. This allows event
--- sources to be more efficient, since they don't need to produce events when
--- nobody is listening.
-newEventWithTriggerRef :: (MonadReflexCreateTrigger t m, MonadRef m, Ref m ~ Ref IO) => m (Event t a, Ref m (Maybe (EventTrigger t a)))
-newEventWithTriggerRef = do
-  rt <- newRef Nothing
-  e <- newEventWithTrigger $ \t -> do
-    writeRef rt $ Just t
-    return $ writeRef rt Nothing
-  return (e, rt)
-{-# INLINE newEventWithTriggerRef #-}
-
--- | Fire the given trigger if it is not 'Nothing'.
-fireEventRef :: (MonadReflexHost t m, MonadRef m, Ref m ~ Ref IO) => Ref m (Maybe (EventTrigger t a)) -> a -> m ()
-fireEventRef mtRef input = do
-  mt <- readRef mtRef
-  case mt of
-    Nothing -> return ()
-    Just trigger -> fireEvents [trigger :=> Identity input]
-
--- | Fire the given trigger if it is not 'Nothing', and read from the given
--- 'EventHandle'.
-fireEventRefAndRead :: (MonadReflexHost t m, MonadRef m, Ref m ~ Ref IO) => Ref m (Maybe (EventTrigger t a)) -> a -> EventHandle t b -> m (Maybe b)
-fireEventRefAndRead mtRef input e = do
-  mt <- readRef mtRef
-  case mt of
-    Nothing -> return Nothing -- Since we aren't firing the input, the output can't fire
-    Just trigger -> fireEventsAndRead [trigger :=> Identity input] $ do
-      mGetValue <- readEvent e
-      case mGetValue of
-        Nothing -> return Nothing
-        Just getValue -> fmap Just getValue
 
 --------------------------------------------------------------------------------
 -- Instances

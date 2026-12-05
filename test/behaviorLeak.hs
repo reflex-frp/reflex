@@ -10,7 +10,6 @@ module Main where
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.Primitive (touch)
-import Control.Monad.Ref
 import Data.Dependent.Sum
 import Data.Functor.Identity
 import GHC.Stats
@@ -46,9 +45,8 @@ main = do
     exitFailure
 
   runSpiderHost $ do
-    (tickE, tickTriggerRef) <- newEventWithTriggerRef
+    (tickE, trigger) <- newEventAndTrigger
     b <- runHostFrame $ testCase tickE
-    Just trigger <- readRef tickTriggerRef
     let fireOnce = void $ fireEventsAndRead [trigger :=> Identity ()] $ do
           v <- sample b
           v `seq` pure ()
