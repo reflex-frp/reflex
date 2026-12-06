@@ -58,7 +58,6 @@ import Reflex.DynamicWriter.Class
 import Reflex.EventWriter.Class
 import Reflex.Host.Class
 import Reflex.PerformEvent.Class
-import Reflex.PostBuild.Class
 import Reflex.Query.Class
 import Reflex.Requester.Class
 import Reflex.TriggerEvent.Class
@@ -230,9 +229,6 @@ instance TriggerEvent t m => TriggerEvent (ProfiledTimeline t) (ProfiledM m) whe
   newTriggerEvent = first coerce <$> lift newTriggerEvent
   newTriggerEventWithOnComplete = first coerce <$> lift newTriggerEventWithOnComplete
   newEventWithLazyTriggerWithOnComplete f = coerce <$> lift (newEventWithLazyTriggerWithOnComplete f)
-
-instance PostBuild t m => PostBuild (ProfiledTimeline t) (ProfiledM m) where
-  getPostBuild = coerce <$> lift getPostBuild
 
 instance BehaviorWriter t w m => BehaviorWriter (ProfiledTimeline t) w (ProfiledM m) where
   tellBehavior = lift . tellBehavior . coerce

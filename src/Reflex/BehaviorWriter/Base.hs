@@ -46,7 +46,6 @@ import Reflex.BehaviorWriter.Class
 import Reflex.Class
 import Reflex.Host.Class
 import Reflex.PerformEvent.Class
-import Reflex.PostBuild.Class
 import Reflex.Query.Class
 import Reflex.Requester.Class
 import Reflex.TriggerEvent.Class
@@ -123,9 +122,6 @@ instance TriggerEvent t m => TriggerEvent t (BehaviorWriterT t w m) where
   newTriggerEvent = lift newTriggerEvent
   newTriggerEventWithOnComplete = lift newTriggerEventWithOnComplete
   newEventWithLazyTriggerWithOnComplete = lift . newEventWithLazyTriggerWithOnComplete
-
-instance PostBuild t m => PostBuild t (BehaviorWriterT t w m) where
-  getPostBuild = lift getPostBuild
 
 instance MonadState s m => MonadState s (BehaviorWriterT t w m) where
   get = lift get

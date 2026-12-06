@@ -60,7 +60,6 @@ import Reflex.EventWriter.Base
 import Reflex.EventWriter.Class
 import Reflex.Host.Class
 import Reflex.PerformEvent.Class
-import Reflex.PostBuild.Class
 import Reflex.Query.Class
 import Reflex.Requester.Class
 import Reflex.TriggerEvent.Class
@@ -283,9 +282,6 @@ instance MFunctor (QueryT t q) where
 instance PrimMonad m => PrimMonad (QueryT t q m) where
   type PrimState (QueryT t q m) = PrimState m
   primitive = lift . primitive
-
-instance PostBuild t m => PostBuild t (QueryT t q m) where
-  getPostBuild = lift getPostBuild
 
 instance MonadAsyncException m => MonadAsyncException (QueryT t q m) where
   mask f = QueryT $ mask $ \unMask -> unQueryT $ f $ QueryT . unMask . unQueryT

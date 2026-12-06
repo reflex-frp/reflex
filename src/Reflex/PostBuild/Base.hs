@@ -35,7 +35,6 @@ import Reflex.Adjustable.Class
 import Reflex.Class
 import Reflex.Host.Class
 import Reflex.PerformEvent.Class
-import Reflex.PostBuild.Class
 import Reflex.TriggerEvent.Class
 
 -- | Provides a basic implementation of 'PostBuild'.
@@ -56,9 +55,7 @@ newtype PostBuildT t m a = PostBuildT {unPostBuildT :: m a}
 instance MonadTrans (PostBuildT t) where
   lift = PostBuildT
 
--- | Run a 'PostBuildT' action.  An 'Event' should be provided that fires
--- immediately after the action is finished running; no other 'Event's should
--- fire first.
+-- | Run a 'PostBuildT' action.
 {-# INLINEABLE runPostBuildT #-}
 runPostBuildT :: PostBuildT t m a -> m a
 runPostBuildT = unPostBuildT
@@ -73,10 +70,6 @@ instance (S.Semigroup a, Applicative m) => S.Semigroup (PostBuildT t m a) where
 instance PrimMonad m => PrimMonad (PostBuildT x m) where
   type PrimState (PostBuildT x m) = PrimState m
   primitive = lift . primitive
-
-instance (Reflex t, MonadHold t m, Monad m) => PostBuild t (PostBuildT t m) where
-  {-# INLINEABLE getPostBuild #-}
-  getPostBuild = PostBuildT now
 
 instance MonadSample t m => MonadSample t (PostBuildT t m) where
   {-# INLINEABLE sample #-}
@@ -129,7 +122,7 @@ instance MonadAtomicRef m => MonadAtomicRef (PostBuildT t m) where
   {-# INLINEABLE atomicModifyRef #-}
   atomicModifyRef r = lift . atomicModifyRef r
 
-instance (Reflex t, MonadHold t m, MonadFix m, Adjustable t m, PerformEvent t m) => Adjustable t (PostBuildT t m) where
+instance Adjustable t m => Adjustable t (PostBuildT t m) where
   runWithReplace a0 a' =
     PostBuildT $ runWithReplace (coerce a0) (coerceEvent a')
   {-# INLINEABLE traverseIntMapWithKeyWithAdjust #-}
