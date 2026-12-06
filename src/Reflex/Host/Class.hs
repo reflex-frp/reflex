@@ -84,12 +84,11 @@ class (ReflexHost t, Applicative m, Monad m) => MonadReadEvent t m | m -> t wher
   --
   -- After event propagation is done, all events can be in two states: either
   -- they are firing with some value or they are not firing.  In the former
-  -- case, this function returns @Just act@, where @act@ in an action to read
-  -- the current value of the event. In the latter case, the function returns
-  -- @Nothing@.
+  -- case, this function returns @Just@ the value. In the latter case, the
+  -- function returns @Nothing@.
   --
   -- This function is normally used in the calllback for 'fireEventsAndRead'.
-  readEvent :: EventHandle t a -> m (Maybe (m a))
+  readEvent :: EventHandle t a -> m (Maybe a)
 
 -- | A monad where new events fed from external sources can be created.
 class (Applicative m, Monad m) => MonadReflexCreateTrigger t m | m -> t where

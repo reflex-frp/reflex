@@ -1,6 +1,5 @@
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -57,9 +56,7 @@ checkHeadEAtMostOnce = S.runSpiderHost $ do
   lateHandle <- Host.runHostFrame $ Host.subscribeEvent headOfInput
   lateOccurrence <-
     Host.fireEventsAndRead [trigger :=> Identity "second"] $
-      Host.readEvent lateHandle >>= \case
-        Nothing -> return Nothing
-        Just getValue -> Just <$> getValue
+      Host.readEvent lateHandle
   return $ isNothing lateOccurrence
 
 hostPerf :: IORef (Maybe Int) -> IO ()
@@ -111,7 +108,7 @@ hostPerf ref = S.runSpiderHost $ do
   liftIO $ putStrLn "#attempting to fire eadd"
   replicateM_ 2 $ do
     liftIO $ putStrLn "#firing eadd"
-    mToPerform <- Host.fireEventsAndRead [addTrigger :=> Identity ()] $ sequence =<< Host.readEvent eventToPerformHandle
+    mToPerform <- Host.fireEventsAndRead [addTrigger :=> Identity ()] $ Host.readEvent eventToPerformHandle
     case mToPerform of
       Nothing -> return ()
       Just toPerform -> do

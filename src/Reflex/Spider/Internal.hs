@@ -2796,7 +2796,7 @@ instance HasSpiderTimeline x => Reflex.Host.Class.ReflexHost (SpiderTimeline x) 
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReadEvent (SpiderTimeline x) (Reflex.Spider.Internal.ReadPhase x) where
   {-# NOINLINE readEvent #-}
-  readEvent h = Reflex.Spider.Internal.ReadPhase $ fmap (fmap return) $ liftIO $ do
+  readEvent h = Reflex.Spider.Internal.ReadPhase $ liftIO $ do
     result <- readIORef $ spiderEventHandleValue h
     touch h
     return result

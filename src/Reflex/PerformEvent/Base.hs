@@ -180,7 +180,7 @@ hostPerformEventTAndRead builder initialHostFrame seed step0 = do
         -> ReadPhase m (Either stop' acc', Maybe (RequesterData (HostFrame t)))
       readStep perfHandle step acc = do
         ds <- step acc
-        more <- sequence =<< readEvent perfHandle
+        more <- readEvent perfHandle
         pure (ds, more)
       -- Fold the step across the cascade until it aborts or the cascade quiesces.
       drain

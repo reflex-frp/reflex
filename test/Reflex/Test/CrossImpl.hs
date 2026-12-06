@@ -90,7 +90,7 @@ testTimeline builder (bMap, eMap) = do
     forM_ (Map.lookup t bMap) $ \val -> fireEvents [rbTrigger :=> Identity val]
     bOutput <- runHostFrame $ sample b'
     eOutput <- fmap join $ forM (Map.lookup t eMap) $ \val ->
-      fireEventsAndRead [reTrigger :=> Identity val] $ sequence =<< readEvent e'Handle
+      fireEventsAndRead [reTrigger :=> Identity val] $ readEvent e'Handle
     liftIO performGC
     return (t, (bOutput, eOutput))
   return (Map.fromList $ map (second fst) outputs, Map.mapMaybe id $ Map.fromList $ map (second snd) outputs)

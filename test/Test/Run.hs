@@ -33,7 +33,7 @@ runApp app b0 input = runSpiderHost $ do
   (appInE, pulseE) <- newEventAndTrigger
   let readPhase out hnd = do
         b <- sample (_appOut_behavior out)
-        frames <- sequence =<< readEvent hnd
+        frames <- readEvent hnd
         return (b, frames)
   let step (out, hnd) acc = (\x -> Right @() (x : acc)) <$> readPhase out hnd
   (_, outAndHandle, _, FireCommand fire) <-
