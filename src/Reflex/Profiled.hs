@@ -226,9 +226,7 @@ instance PerformEvent t m => PerformEvent (ProfiledTimeline t) (ProfiledM m) whe
   performEvent = lift . fmap coerce . performEvent . coerce
 
 instance TriggerEvent t m => TriggerEvent (ProfiledTimeline t) (ProfiledM m) where
-  newTriggerEvent = first coerce <$> lift newTriggerEvent
-  newTriggerEventWithOnComplete = first coerce <$> lift newTriggerEventWithOnComplete
-  newEventWithLazyTriggerWithOnComplete f = coerce <$> lift (newEventWithLazyTriggerWithOnComplete f)
+  newTriggerEventWithSetup setup = first coerce <$> lift (newTriggerEventWithSetup setup)
 
 instance BehaviorWriter t w m => BehaviorWriter (ProfiledTimeline t) w (ProfiledM m) where
   tellBehavior = lift . tellBehavior . coerce

@@ -287,9 +287,7 @@ instance MonadAsyncException m => MonadAsyncException (QueryT t q m) where
   mask f = QueryT $ mask $ \unMask -> unQueryT $ f $ QueryT . unMask . unQueryT
 
 instance TriggerEvent t m => TriggerEvent t (QueryT t q m) where
-  newTriggerEvent = lift newTriggerEvent
-  newTriggerEventWithOnComplete = lift newTriggerEventWithOnComplete
-  newEventWithLazyTriggerWithOnComplete = lift . newEventWithLazyTriggerWithOnComplete
+  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
 
 instance PerformEvent t m => PerformEvent t (QueryT t q m) where
   type Performable (QueryT t q m) = Performable m

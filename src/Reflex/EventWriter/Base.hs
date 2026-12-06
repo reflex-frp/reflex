@@ -227,9 +227,7 @@ instance PerformEvent t m => PerformEvent t (EventWriterT t w m) where
   performEvent = lift . performEvent
 
 instance TriggerEvent t m => TriggerEvent t (EventWriterT t w m) where
-  newTriggerEvent = lift newTriggerEvent
-  newTriggerEventWithOnComplete = lift newTriggerEventWithOnComplete
-  newEventWithLazyTriggerWithOnComplete = lift . newEventWithLazyTriggerWithOnComplete
+  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
 
 instance MonadReader r m => MonadReader r (EventWriterT t w m) where
   ask = lift ask

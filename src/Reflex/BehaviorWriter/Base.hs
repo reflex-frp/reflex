@@ -119,9 +119,7 @@ instance PerformEvent t m => PerformEvent t (BehaviorWriterT t w m) where
   performEvent = lift . performEvent
 
 instance TriggerEvent t m => TriggerEvent t (BehaviorWriterT t w m) where
-  newTriggerEvent = lift newTriggerEvent
-  newTriggerEventWithOnComplete = lift newTriggerEventWithOnComplete
-  newEventWithLazyTriggerWithOnComplete = lift . newEventWithLazyTriggerWithOnComplete
+  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
 
 instance MonadState s m => MonadState s (BehaviorWriterT t w m) where
   get = lift get

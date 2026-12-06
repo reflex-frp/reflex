@@ -73,21 +73,12 @@ instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (TriggerEven
   newFanEventWithTrigger f = lift $ newFanEventWithTrigger f
 
 instance MonadReflexCreateTrigger t m => TriggerEvent t (TriggerEventT t m) where
-  {-# INLINEABLE newTriggerEvent #-}
-  newTriggerEvent = do
-    (e, t) <- newTriggerEventWithOnComplete
-    return (e, \a -> t a $ return ())
-  {-# INLINEABLE newTriggerEventWithOnComplete #-}
-  newTriggerEventWithOnComplete = do
+  {-# INLINEABLE newTriggerEventWithSetup #-}
+  newTriggerEventWithSetup setup = do
     enqueue <- askEnqueueTriggerInvocations
-    (eResult, resultTrigger) <- lift newEventAndTrigger
-    return . (,) eResult $ \a cb ->
-      enqueue [resultTrigger :=> TriggerInvocation a cb]
-  {-# INLINEABLE newEventWithLazyTriggerWithOnComplete #-}
-  newEventWithLazyTriggerWithOnComplete f = do
-    enqueue <- askEnqueueTriggerInvocations
-    fmap fst . lift . newEventWithTrigger $ \t ->
-      f $ \a cb -> enqueue [t :=> TriggerInvocation a cb]
+    let fireWith trigger a onComplete = enqueue [trigger :=> TriggerInvocation a onComplete]
+    (e, trigger) <- lift $ newEventWithTrigger $ setup . fireWith
+    return (e, fireWith trigger)
 
 instance MonadRef m => MonadRef (TriggerEventT t m) where
   type Ref (TriggerEventT t m) = Ref m

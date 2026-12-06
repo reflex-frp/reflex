@@ -151,9 +151,7 @@ instance PerformEvent t m => PerformEvent t (DynamicWriterT t w m) where
   performEvent = lift . performEvent
 
 instance TriggerEvent t m => TriggerEvent t (DynamicWriterT t w m) where
-  newTriggerEvent = lift newTriggerEvent
-  newTriggerEventWithOnComplete = lift newTriggerEventWithOnComplete
-  newEventWithLazyTriggerWithOnComplete = lift . newEventWithLazyTriggerWithOnComplete
+  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
 
 instance MonadState s m => MonadState s (DynamicWriterT t w m) where
   get = lift get
