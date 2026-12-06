@@ -193,20 +193,15 @@ hostPerformEventTAndRead builder initialHostFrame seed step0 = do
       drain _ _ (Right acc, Nothing) = pure $ Right acc
       drain perfHandle step (Right acc, Just toPerform) =
         drain perfHandle step =<< do
-          hostFrameAndRead
-            (traverseRequesterData (fmap Identity) toPerform)
-            (\responses -> pure [responseTrigger :=> Identity responses])
-            (const (readStep perfHandle step acc))
+          hostFrameAndRead $ do
+            responses <- traverseRequesterData (fmap Identity) toPerform
+            pure ([responseTrigger :=> Identity responses], readStep perfHandle step acc)
   (a, b, perfHandle, frame0) <-
-    hostFrameAndRead
-      ( do
-          (result, eventToPerform) <- runRequesterT (unPerformEventT builder) response
-          perfHandle' :: EventHandle t (RequesterData (HostFrame t)) <- subscribeEvent eventToPerform
-          b' <- initialHostFrame result
-          pure (result, b', perfHandle')
-      )
-      (const (pure []))
-      (\(result, b', perfHandle') -> (,,,) result b' perfHandle' <$> readStep perfHandle' (step0 b') seed)
+    hostFrameAndRead $ do
+      (result, eventToPerform) <- runRequesterT (unPerformEventT builder) response
+      perfHandle' :: EventHandle t (RequesterData (HostFrame t)) <- subscribeEvent eventToPerform
+      b' <- initialHostFrame result
+      pure ([], (,,,) result b' perfHandle' <$> readStep perfHandle' (step0 b') seed)
   t0result <- drain perfHandle (step0 b) frame0
   pure
     ( a

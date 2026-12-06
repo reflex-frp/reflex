@@ -284,7 +284,7 @@ instance PrimMonad m => PrimMonad (ProfiledM m) where
 
 instance MonadReflexHost t m => MonadReflexHost (ProfiledTimeline t) (ProfiledM m) where
   type ReadPhase (ProfiledM m) = ProfiledM (ReadPhase m)
-  hostFrameAndRead build getTriggers readPhase = lift $ hostFrameAndRead (coerce build) (runProfiledM . getTriggers) (runProfiledM . readPhase)
+  hostFrameAndRead build = lift $ hostFrameAndRead $ fmap runProfiledM <$> runProfiledM build
 
 instance MonadReadEvent t m => MonadReadEvent (ProfiledTimeline t) (ProfiledM m) where
   readEvent = lift . readEvent
