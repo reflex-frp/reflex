@@ -138,24 +138,21 @@ class
   type ReadPhase m :: Type -> Type
 
   -- | Run a 'HostFrame' action and, in the same instant, fire the triggers
-  -- it produces and observe the results.
+  -- that it returns and run the 'ReadPhase' action that it returns.
   --
-  -- The build action runs first and returns its result. After hold
-  -- initializations are processed (which subscribes holds to their events,
-  -- populating event trigger refs), the trigger extraction action runs and
-  -- returns the triggers to fire in this frame. Just like with
-  -- 'fireEventsAndRead', this list must not contain a trigger twice. The
-  -- triggers are then propagated, the read phase observes the settled frame,
-  -- and only then does finalization advance time. This matches the pure
-  -- reference semantics where build and frame 0 are the same instant, so a
-  -- build-time 'now' is observable.
+  -- The build action runs first. After hold initializations are processed,
+  -- the triggers are propagated. Just like with 'fireEventsAndRead', the list
+  -- must not contain a trigger twice. The read phase then observes the
+  -- settled frame, and only then does finalization advance time. This matches
+  -- the pure reference semantics where build and frame 0 are the same
+  -- instant, so a build-time 'now' is observable.
   --
   -- This is the sole primitive of the class: every frame an instance can run
   -- goes through it, so building, firing, and reading cannot disagree about
   -- what an instant is. 'fireEventsAndRead' (a frame with no build) and
   -- 'runHostFrame' (a frame with no external triggers and no observation)
   -- are derived from it.
-  hostFrameAndRead :: HostFrame t a -> (a -> HostFrame t [DSum (EventTrigger t) Identity]) -> (a -> ReadPhase m b) -> m b
+  hostFrameAndRead :: HostFrame t ([DSum (EventTrigger t) Identity], ReadPhase m a) -> m a
 
 -- | Propagate some events firings and read the values of events afterwards.
 --
@@ -175,8 +172,7 @@ class
 -- using this function. The read callback can be used to read output events
 -- and perform a corresponding response action to the external event.
 fireEventsAndRead :: MonadReflexHost t m => [DSum (EventTrigger t) Identity] -> ReadPhase m a -> m a
-fireEventsAndRead inputs readPhase =
-  hostFrameAndRead (pure ()) (const (pure inputs)) (const readPhase)
+fireEventsAndRead inputs readPhase = hostFrameAndRead $ pure (inputs, readPhase)
 {-# INLINE fireEventsAndRead #-}
 
 -- | Run a frame without any events firing and without observing the frame.
@@ -187,7 +183,7 @@ fireEventsAndRead inputs readPhase =
 -- This function is commonly used to set up the basic event network when the
 -- application starts up.
 runHostFrame :: MonadReflexHost t m => HostFrame t a -> m a
-runHostFrame hostFrame = hostFrameAndRead hostFrame (const (pure [])) pure
+runHostFrame hostFrame = hostFrameAndRead $ (\a -> ([], pure a)) <$> hostFrame
 {-# INLINE runHostFrame #-}
 
 -- | Like 'fireEventsAndRead', but without reading any events.
@@ -208,7 +204,7 @@ instance MonadSubscribeEvent t m => MonadSubscribeEvent t (ReaderT r m) where
 
 instance MonadReflexHost t m => MonadReflexHost t (ReaderT r m) where
   type ReadPhase (ReaderT r m) = ReadPhase m
-  hostFrameAndRead build getTriggers readPhase = lift $ hostFrameAndRead build getTriggers readPhase
+  hostFrameAndRead = lift . hostFrameAndRead
 
 instance (MonadReflexCreateTrigger t m, Monoid w) => MonadReflexCreateTrigger t (WriterT w m) where
   newEventWithTrigger = lift . newEventWithTrigger
@@ -219,7 +215,7 @@ instance (MonadSubscribeEvent t m, Monoid w) => MonadSubscribeEvent t (WriterT w
 
 instance (MonadReflexHost t m, Monoid w) => MonadReflexHost t (WriterT w m) where
   type ReadPhase (WriterT w m) = ReadPhase m
-  hostFrameAndRead build getTriggers readPhase = lift $ hostFrameAndRead build getTriggers readPhase
+  hostFrameAndRead = lift . hostFrameAndRead
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (StateT s m) where
   newEventWithTrigger = lift . newEventWithTrigger
@@ -230,7 +226,7 @@ instance MonadSubscribeEvent t m => MonadSubscribeEvent t (StateT r m) where
 
 instance MonadReflexHost t m => MonadReflexHost t (StateT s m) where
   type ReadPhase (StateT s m) = ReadPhase m
-  hostFrameAndRead build getTriggers readPhase = lift $ hostFrameAndRead build getTriggers readPhase
+  hostFrameAndRead = lift . hostFrameAndRead
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (Strict.StateT s m) where
   newEventWithTrigger = lift . newEventWithTrigger
@@ -241,7 +237,7 @@ instance MonadSubscribeEvent t m => MonadSubscribeEvent t (Strict.StateT r m) wh
 
 instance MonadReflexHost t m => MonadReflexHost t (Strict.StateT s m) where
   type ReadPhase (Strict.StateT s m) = ReadPhase m
-  hostFrameAndRead build getTriggers readPhase = lift $ hostFrameAndRead build getTriggers readPhase
+  hostFrameAndRead = lift . hostFrameAndRead
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (ContT r m) where
   newEventWithTrigger = lift . newEventWithTrigger
@@ -252,7 +248,7 @@ instance MonadSubscribeEvent t m => MonadSubscribeEvent t (ContT r m) where
 
 instance MonadReflexHost t m => MonadReflexHost t (ContT r m) where
   type ReadPhase (ContT r m) = ReadPhase m
-  hostFrameAndRead build getTriggers readPhase = lift $ hostFrameAndRead build getTriggers readPhase
+  hostFrameAndRead = lift . hostFrameAndRead
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (ExceptT e m) where
   newEventWithTrigger = lift . newEventWithTrigger
@@ -263,7 +259,7 @@ instance MonadSubscribeEvent t m => MonadSubscribeEvent t (ExceptT r m) where
 
 instance MonadReflexHost t m => MonadReflexHost t (ExceptT e m) where
   type ReadPhase (ExceptT e m) = ReadPhase m
-  hostFrameAndRead build getTriggers readPhase = lift $ hostFrameAndRead build getTriggers readPhase
+  hostFrameAndRead = lift . hostFrameAndRead
 
 instance (MonadReflexCreateTrigger t m, Monoid w) => MonadReflexCreateTrigger t (RWST r w s m) where
   newEventWithTrigger = lift . newEventWithTrigger
@@ -274,4 +270,4 @@ instance (MonadSubscribeEvent t m, Monoid w) => MonadSubscribeEvent t (RWST r w 
 
 instance (MonadReflexHost t m, Monoid w) => MonadReflexHost t (RWST r w s m) where
   type ReadPhase (RWST r w s m) = ReadPhase m
-  hostFrameAndRead build getTriggers readPhase = lift $ hostFrameAndRead build getTriggers readPhase
+  hostFrameAndRead = lift . hostFrameAndRead

@@ -121,10 +121,9 @@ runTest :: (MonadReflexHost t m, MonadIORef m, NFData b) => HostFrame t (Schedul
 runTest build readResult = do
   liftIO performGC
   (s, a, frame0) <-
-    hostFrameAndRead
-      build
-      (\(s, _) -> pure $ map firingTrigger (IntMap.findWithDefault [] 0 s))
-      (\(s, a) -> do v <- readResult a; pure (s, a, v))
+    hostFrameAndRead $ do
+      (s, a) <- build
+      pure (map firingTrigger (IntMap.findWithDefault [] 0 s), (,,) s a <$> readResult a)
   frame0' <- liftIO . evaluate . force $ frame0
   rest <- testScheduleRest s (readResult a)
   pure $ IntMap.insert 0 frame0' rest

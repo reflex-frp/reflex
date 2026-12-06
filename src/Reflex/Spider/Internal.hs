@@ -2820,17 +2820,16 @@ instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexCreateTrigger (Spid
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexHost (SpiderTimeline x) (SpiderHost x) where
   {-# SPECIALIZE instance Reflex.Host.Class.MonadReflexHost (SpiderTimeline Global) (SpiderHost Global) #-}
   type ReadPhase (SpiderHost x) = Reflex.Spider.Internal.ReadPhase x
-  hostFrameAndRead build getTriggers readPhase = runHostFrameFireAndRead (runSpiderHostFrame build) (runSpiderHostFrame . getTriggers) (\a -> let Reflex.Spider.Internal.ReadPhase r = readPhase a in r)
+  hostFrameAndRead = runHostFrameFireAndRead . runSpiderHostFrame
 
-runHostFrameFireAndRead :: forall x a b. HasSpiderTimeline x => EventM x a -> (a -> EventM x [DSum (RootTrigger x) Identity]) -> (a -> EventM x b) -> SpiderHost x b
-runHostFrameFireAndRead build getTriggers readPhase = do
+runHostFrameFireAndRead :: forall x a. HasSpiderTimeline x => EventM x ([DSum (RootTrigger x) Identity], Reflex.Spider.Internal.ReadPhase x a) -> SpiderHost x a
+runHostFrameFireAndRead build = do
   let t = spiderTimeline :: SpiderTimelineEnv x
   SpiderHost $ withMVar (_spiderTimeline_lock (unSTE t)) $ \_ -> unSpiderHost $ runFrame $ do
-    a <- build
+    (roots, Reflex.Spider.Internal.ReadPhase readPhase) <- build
     env <- asksEventEnv id
     runHoldInits (eventEnvHoldInits env) (eventEnvDynInits env) (eventEnvMergeInits env)
-    roots <- getTriggers a
-    propagateAndRead roots (readPhase a)
+    propagateAndRead roots readPhase
 
 unsafeNewSpiderTimelineEnv :: forall x. IO (SpiderTimelineEnv x)
 unsafeNewSpiderTimelineEnv = do
