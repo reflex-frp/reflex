@@ -7,7 +7,7 @@
 
 module Reflex.Host.Headless where
 
-import Control.Concurrent.Chan (newChan, readChan)
+import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Monad.Catch (MonadCatch, MonadMask, MonadThrow)
 import Control.Monad.Fix (MonadFix, fix)
 import Control.Monad.IO.Class (MonadIO, liftIO)
@@ -68,7 +68,7 @@ runHeadlessApp guest =
     (_, shutdownEventHandle, shutdownImmediately, fc) <-
       hostPerformEventTAndRead
         ( runPostBuildT -- guest can access the post-build 'Event'
-            . flip runTriggerEventT events -- guest can create triggers, queued to 'events'
+            . flip runTriggerEventT (writeChan events) -- guest can create triggers, queued to 'events'
             $ guest
         )
         subscribeEvent
