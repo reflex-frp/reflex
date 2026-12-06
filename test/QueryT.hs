@@ -4,11 +4,13 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE RecursiveDo #-}
 {-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE UndecidableInstances #-}
 
 import Control.Lens
+import Control.Monad (void)
 import Control.Monad.Fix
 import Data.Align
 import Data.Functor.Misc
@@ -18,6 +20,8 @@ import Data.Map.Monoidal (MonoidalMap)
 import Data.Semigroup
 import Data.Semigroup.Commutative
 import Data.These
+import Test.Tasty
+import Test.Tasty.HUnit
 
 import qualified Data.AppendMap as AMap
 
@@ -28,6 +32,7 @@ import Data.These.Lens
 import Data.Patch.MapWithMove
 
 import Reflex
+import Reflex.Host.Class (runHostFrame)
 import Test.Run
 
 newtype MyQuery = MyQuery SelectedCount
@@ -68,20 +73,32 @@ instance (Eq a, Ord k, Group a, Align (MonoidalMap k)) => Group (Selector k a) w
 instance (Eq a, Ord k, Group a, Align (MonoidalMap k)) => Commutative (Selector k a)
 
 main :: IO ()
-main = do
-  [0, 1, 1, 0] <-
-    fmap (map fst . concat)
-      $ runApp (testQueryT testRunWithReplace) ()
-      $ map (Just . That) [That (), This (), That ()]
-  [0, 1, 1, 0] <-
-    fmap (map fst . concat)
-      $ runApp (testQueryT testSequenceDMapWithAdjust) ()
-      $ map (Just . That) [That (), This (), That ()]
-  [0, 1, 1, 0] <-
-    fmap (map fst . concat)
-      $ runApp (testQueryT testSequenceDMapWithAdjustWithMove) ()
-      $ map (Just . That) [That (), This (), That ()]
-  return ()
+main =
+  defaultMain $
+    testGroup
+      "QueryT"
+      [ testCase "runWithReplace" $
+          queriedKeys (testQueryT testRunWithReplace) >>= (@?= [0, 1, 1, 0])
+      , testCase "traverseDMapWithKeyWithAdjust" $
+          queriedKeys (testQueryT testSequenceDMapWithAdjust) >>= (@?= [0, 1, 1, 0])
+      , testCase "traverseDMapWithKeyWithAdjustWithMove" $
+          queriedKeys (testQueryT testSequenceDMapWithAdjustWithMove) >>= (@?= [0, 1, 1, 0])
+      , testCase "a query that reads a query result which the caller defines after runQueryT in a rec" $ do
+          let oneSelection = MyQuery $ SelectedCount 1
+          sampledQueries <- runSpiderHost $ runHostFrame $ do
+            rec (_, queries) <- flip runQueryT queryResult $ do
+                  firstResult <- queryDyn $ pure oneSelection
+                  -- '<$' would not read the current value of firstResult.
+                  void $ queryDyn $ (\() -> oneSelection) <$> firstResult
+                queryResult <- holdDyn () never
+            sample $ currentIncremental queries
+          sampledQueries @?= MyQuery (SelectedCount 2)
+      ]
+  where
+    queriedKeys app =
+      fmap (map fst . concat)
+        $ runApp app ()
+        $ map (Just . That) [That (), This (), That ()]
 
 testQueryT
   :: (Reflex t, MonadFix m, MonadHold t m)

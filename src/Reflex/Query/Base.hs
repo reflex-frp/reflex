@@ -74,9 +74,14 @@ deriving instance MonadSample t m => MonadSample t (QueryT t q m)
 runQueryT :: (MonadHold t m, Commutative q, Group q, Reflex t) => QueryT t q m a -> Dynamic t (QueryResult q) -> m (a, Incremental t (AdditivePatch q))
 runQueryT (QueryT a) qr = do
   ((r, bs), es) <- runReaderT (runEventWriterT (runStateT a mempty)) qr
-  v0 <- foldlM (\b c -> (b <>) <$> sample c) mempty bs
-  inc <- holdIncremental v0 (fmapCheap AdditivePatch es)
-  return (r, inc)
+  queriesAtBuild <- buildDynamic (foldlM (\b c -> (b <>) <$> sample c) mempty bs) never
+  queriesSinceBuild <- holdIncremental mempty (fmapCheap AdditivePatch es)
+  return
+    ( r
+    , unsafeBuildIncremental
+        ((<>) <$> sample (current queriesAtBuild) <*> sample (currentIncremental queriesSinceBuild))
+        (fmapCheap AdditivePatch es)
+    )
 
 newtype QueryTLoweredResult t q v = QueryTLoweredResult (v, [Behavior t q])
 
