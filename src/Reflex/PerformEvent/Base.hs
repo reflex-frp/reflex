@@ -51,26 +51,26 @@ import Reflex.Requester.Class
 import Control.Monad.Identity
 #endif
 
--- | Fires events for the given 'EventTrigger's and then folds the caller's step
--- function over every resulting frame. Multiple frames can occur due to
--- 'Reflex.Performevent.Class.PerformEvent.performEvent' feeding back new occurrences.
--- As for 'Reflex.Host.Class.fireEventsAndRead', the list must not contain one
--- trigger twice.
+-- | Run a frame at /t/ in which the given occurrences happen, then the frames
+-- at /t+1/, /t+2/, ... that 'performEvent' causes. The read function runs in
+-- each of these frames and passes its observation on to the next one. The loop
+-- stops when the read function returns 'Left', and then the actions of the
+-- 'performEvent' occurrences at that time or later don't run.
 --
--- The caller is able to exit early by returning @Left <exitValue>@, after which
--- no more effects are performed.
+-- The list must not contain a trigger twice (see
+-- 'Reflex.Host.Class.hostFrameAndRead').
 newtype FireCommand t m = FireCommand
   { runFireCommandAndRead
-      :: forall stop acc
+      :: forall exit observation
        . [DSum (EventTrigger t) Identity]
-      -> acc
-      -> (acc -> ReadPhase m (Either stop acc))
-      -> m (Either stop acc)
+      -> observation
+      -> (observation -> ReadPhase m (Either exit observation))
+      -> m (Either exit observation)
   }
 
 -- | Like 'runFireCommandAndRead', but without reading any events.
 runFireCommand :: MonadReflexHost t m => FireCommand t m -> [DSum (EventTrigger t) Identity] -> m ()
-runFireCommand fc triggers = void $ runFireCommandAndRead fc triggers () (\_ -> pure $ Right ())
+runFireCommand fireCommand triggers = void $ runFireCommandAndRead fireCommand triggers () (\_ -> pure $ Right ())
 
 -- | Provides a basic implementation of 'PerformEvent'.  Note that, despite the
 -- name, 'PerformEventT' is not an instance of 'MonadTrans'.
@@ -143,85 +143,78 @@ instance ReflexHost t => MonadReflexCreateTrigger t (PerformEventT t m) where
   {-# INLINEABLE newFanEventWithTrigger #-}
   newFanEventWithTrigger f = PerformEventT $ lift $ newFanEventWithTrigger f
 
--- | Handles the frame lifecycle for a 'PerformEventT' program.
+-- | Run a 'PerformEventT' action at t₀, then the frames that its
+-- 'performEvent' occurrences cause.
 --
--- * At t₀, the host-setup function is run, and any initial 'Performable'
---   actions are evaluated outside of Reflex-time.
+-- The actions of the 'performEvent' occurrences at t₀ run in the build action
+-- of the frame at t₁, and their results occur at t₁. This repeats at t₂, t₃,
+-- ... until a time at which the 'performEvent' input events don't occur. The
+-- read function reads each of these frames, starting at t₀, and can stop the
+-- loop by returning 'Left'.
 --
--- * At t₁, the results are fed back as occurrences to the 'performEvent' result
---   events.
---
--- * If these result occurrences produce more 'Performable' actions, these are
---   fed back as new occurrences at t₂, and so on, until no more actions are
---   produced.
---
--- If 'Performable' occurrences happen after the initial settle, the same loop
--- repeats. It returns the setup results, the folded observation of the frame-0
--- settle, and a 'FireCommand' for subsequent frames.
+-- Returns the action's result, the result of @useBuildResult@, the last
+-- result of the read function and a 'FireCommand' for the frames after that.
 {-# INLINEABLE hostPerformEventTAndRead #-}
 hostPerformEventTAndRead
-  :: forall t m a b acc0 stop0
+  :: forall t m a b exit observation
    . MonadReflexHost t m
   => PerformEventT t m a
   -> (a -> HostFrame t b)
-  -- ^ Setup on the t₀ result (e.g. do 'subscribeEvent' here).
-  -> acc0
-  -- ^ Initial value for the fold over the Perform-loop.
-  -> (b -> acc0 -> ReadPhase m (Either stop0 acc0))
-  -- ^ Perform-loop fold function.
-  -> m (a, b, Either stop0 acc0, FireCommand t m)
-hostPerformEventTAndRead builder initialHostFrame seed step0 = do
+  -- ^ @useBuildResult@ runs in the build action at t₀, for example to
+  -- 'subscribeEvent' to the action's result.
+  -> observation
+  -> (b -> observation -> ReadPhase m (Either exit observation))
+  -> m (a, b, Either exit observation, FireCommand t m)
+hostPerformEventTAndRead performEventAction useBuildResult initialObservation observeFrame = do
   (response, responseTrigger) <- newEventAndTrigger
-  let readStep
-        :: forall stop' acc'
+  let readFrame
+        :: forall exit' observation'
          . EventHandle t (RequesterData (HostFrame t))
-        -> (acc' -> ReadPhase m (Either stop' acc'))
-        -> acc'
-        -> ReadPhase m (Either stop' acc', Maybe (RequesterData (HostFrame t)))
-      readStep perfHandle step acc = do
-        ds <- step acc
-        more <- readEvent perfHandle
-        pure (ds, more)
-      -- Fold the step across the cascade until it aborts or the cascade quiesces.
-      drain
-        :: forall stop' acc'
+        -> (observation' -> ReadPhase m (Either exit' observation'))
+        -> observation'
+        -> ReadPhase m (Either exit' observation', Maybe (RequesterData (HostFrame t)))
+      readFrame performRequestsHandle observe observation = do
+        exitOrObservation <- observe observation
+        performRequests <- readEvent performRequestsHandle
+        pure (exitOrObservation, performRequests)
+      runPerformFrames
+        :: forall exit' observation'
          . EventHandle t (RequesterData (HostFrame t))
-        -> (acc' -> ReadPhase m (Either stop' acc'))
-        -> (Either stop' acc', Maybe (RequesterData (HostFrame t)))
-        -> m (Either stop' acc')
-      drain _ _ (Left stop, _) = pure $ Left stop
-      drain _ _ (Right acc, Nothing) = pure $ Right acc
-      drain perfHandle step (Right acc, Just toPerform) =
-        drain perfHandle step =<< do
+        -> (observation' -> ReadPhase m (Either exit' observation'))
+        -> (Either exit' observation', Maybe (RequesterData (HostFrame t)))
+        -> m (Either exit' observation')
+      runPerformFrames _ _ (Left exit, _) = pure $ Left exit
+      runPerformFrames _ _ (Right observation, Nothing) = pure $ Right observation
+      runPerformFrames performRequestsHandle observe (Right observation, Just performRequests) =
+        runPerformFrames performRequestsHandle observe =<< do
           hostFrameAndRead $ do
-            responses <- traverseRequesterData (fmap Identity) toPerform
-            pure ([responseTrigger :=> Identity responses], readStep perfHandle step acc)
-  (a, b, perfHandle, frame0) <-
+            responses <- traverseRequesterData (fmap Identity) performRequests
+            pure ([responseTrigger :=> Identity responses], readFrame performRequestsHandle observe observation)
+  (a, b, performRequestsHandle, buildFrameRead) <-
     hostFrameAndRead $ do
-      (result, eventToPerform) <- runRequesterT (unPerformEventT builder) response
-      perfHandle' :: EventHandle t (RequesterData (HostFrame t)) <- subscribeEvent eventToPerform
-      b' <- initialHostFrame result
-      pure ([], (,,,) result b' perfHandle' <$> readStep perfHandle' (step0 b') seed)
-  t0result <- drain perfHandle (step0 b) frame0
+      (result, performRequestsEvent) <- runRequesterT (unPerformEventT performEventAction) response
+      performRequestsHandle' :: EventHandle t (RequesterData (HostFrame t)) <- subscribeEvent performRequestsEvent
+      b' <- useBuildResult result
+      pure ([], (,,,) result b' performRequestsHandle' <$> readFrame performRequestsHandle' (observeFrame b') initialObservation)
+  buildFrameObservation <- runPerformFrames performRequestsHandle (observeFrame b) buildFrameRead
   pure
     ( a
     , b
-    , t0result
-    , FireCommand $ \triggers v step ->
-        drain perfHandle step =<< fireEventsAndRead triggers (readStep perfHandle step v)
+    , buildFrameObservation
+    , FireCommand $ \triggers observation observe ->
+        runPerformFrames performRequestsHandle observe =<< fireEventsAndRead triggers (readFrame performRequestsHandle observe observation)
     )
 
--- | Like 'hostPerformEventTAndRead', but without observing the frame in which
--- the network is built.
+-- | Like 'hostPerformEventTAndRead', but without reading the resulting frames.
 {-# INLINEABLE hostPerformEventT #-}
 hostPerformEventT
   :: forall t m a
    . MonadReflexHost t m
   => PerformEventT t m a
   -> m (a, FireCommand t m)
-hostPerformEventT builder = do
-  (a, _, _, fc) <- hostPerformEventTAndRead builder (const $ pure ()) () (\_ _ -> pure $ Right ())
-  pure (a, fc)
+hostPerformEventT performEventAction = do
+  (a, _, _, fireCommand) <- hostPerformEventTAndRead performEventAction (const $ pure ()) () (\_ _ -> pure $ Right ())
+  pure (a, fireCommand)
 
 instance ReflexHost t => MonadSample t (PerformEventT t m) where
   {-# INLINEABLE sample #-}

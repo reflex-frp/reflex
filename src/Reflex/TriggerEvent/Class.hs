@@ -23,38 +23,28 @@ import Reflex.Class
 -- | 'TriggerEvent' represents actions that can create 'Event's that can be
 -- triggered by 'IO' actions.
 class Monad m => TriggerEvent t m | m -> t where
-  -- | Create an 'Event' and the function that fires it.  The function takes
-  -- the value and a callback to invoke once the 'Event' occurrence has
-  -- finished firing.  The resulting 'Event' will fire at some point in the
-  -- future; this may not be synchronous.
+  -- | Create an 'Event' and a function that gives it occurrences. The function
+  -- takes the value and an @onComplete@ action. The event occurs at a later
+  -- time, in a frame that the host runs, and @onComplete@ runs after that
+  -- frame.
   --
-  -- The setup gets the same kind of function when the 'Event' gets its first
-  -- subscriber, so that external listeners can be subscribed lazily, and it
-  -- returns the teardown to run when the 'Event' is no longer being listened
-  -- to.  Note that the setup/teardown may happen multiple times, and there is
-  -- no guarantee that the teardown will be executed promptly, or even at all,
-  -- in the case of program termination.  The setup and teardown must not run
-  -- a frame.
+  -- The setup callback gets the same function. Setup and teardown work as in
+  -- 'Reflex.Host.Class.newEventWithTrigger'.
   newTriggerEventWithSetup :: ((a -> IO () -> IO ()) -> IO (IO ())) -> m (Event t a, a -> IO () -> IO ())
 
--- | Create a triggerable 'Event'.  Whenever the resulting function is called,
--- the resulting 'Event' will fire at some point in the future.  Note that
--- this may not be synchronous.
+-- | Like 'newTriggerEventWithOnComplete', without the @onComplete@ action.
 {-# INLINEABLE newTriggerEvent #-}
 newTriggerEvent :: TriggerEvent t m => m (Event t a, a -> IO ())
 newTriggerEvent = do
   (e, fire) <- newTriggerEventWithOnComplete
   return (e, \a -> fire a $ return ())
 
--- | Like 'newTriggerEvent', but the callback itself takes another callback,
--- to be invoked once the requested 'Event' occurrence has finished firing.
--- This allows synchronous operation.
+-- | Like 'newTriggerEventWithSetup', without a setup callback.
 {-# INLINEABLE newTriggerEventWithOnComplete #-}
 newTriggerEventWithOnComplete :: TriggerEvent t m => m (Event t a, a -> IO () -> IO ())
 newTriggerEventWithOnComplete = newTriggerEventWithSetup $ \_ -> return $ return ()
 
--- | Like 'newTriggerEventWithSetup', for a source that only fires the 'Event'
--- between setup and teardown.
+-- | Like 'newTriggerEventWithSetup', but returns only the 'Event'.
 {-# INLINEABLE newEventWithLazyTriggerWithOnComplete #-}
 newEventWithLazyTriggerWithOnComplete :: TriggerEvent t m => ((a -> IO () -> IO ()) -> IO (IO ())) -> m (Event t a)
 newEventWithLazyTriggerWithOnComplete = fmap fst . newTriggerEventWithSetup
