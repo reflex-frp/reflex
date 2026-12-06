@@ -1,6 +1,5 @@
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -47,28 +46,25 @@ main = do
 {- HLINT ignore checkHeadEAtMostOnce "Functor law" -}
 checkHeadEAtMostOnce :: IO Bool
 checkHeadEAtMostOnce = S.runSpiderHost $ do
-  (inputEvent, inputTriggerRef) <- Host.newEventWithTriggerRef
+  (inputEvent, trigger) <- Host.newEventAndTrigger
   -- fmap goes through push/cacheEvent, whose subscribers live in a weak bag;
   -- a plain root event may retain its subscribers strongly and mask the bug.
   headOfInput <- Host.runHostFrame $ R.headE (fmap id (inputEvent :: R.Event S.Spider String))
   liftIO performMajorGC
-  Just trigger <- liftIO $ readIORef inputTriggerRef
   Host.fireEvents [trigger :=> Identity "first"]
   liftIO performMajorGC
   lateHandle <- Host.runHostFrame $ Host.subscribeEvent headOfInput
   lateOccurrence <-
     Host.fireEventsAndRead [trigger :=> Identity "second"] $
-      Host.readEvent lateHandle >>= \case
-        Nothing -> return Nothing
-        Just getValue -> Just <$> getValue
+      Host.readEvent lateHandle
   return $ isNothing lateOccurrence
 
 hostPerf :: IORef (Maybe Int) -> IO ()
 hostPerf ref = S.runSpiderHost $ do
   ---- body
   liftIO $ putStrLn "#creating triggers"
-  (response', responseTrigger) <- Host.newEventWithTriggerRef
-  (eadd', addTriggerRef) <- Host.newEventWithTriggerRef
+  (response', responseTrigger) <- Host.newEventAndTrigger
+  (eadd', addTrigger) <- Host.newEventAndTrigger
   let response = S.unSpiderEvent response'
       eadd = S.unSpiderEvent eadd'
   liftIO $ putStrLn "#creating event graph"
@@ -110,19 +106,14 @@ hostPerf ref = S.runSpiderHost $ do
   eventToPerformHandle <- Host.runHostFrame $ Host.subscribeEvent (S.SpiderEvent eventToPerform)
   liftIO $ putStrLn "#performing GC" >> performMajorGC
   liftIO $ putStrLn "#attempting to fire eadd"
-  mAddTrigger <- readRef addTriggerRef
-  forM_ mAddTrigger $ \t -> replicateM_ 2 $ do
+  replicateM_ 2 $ do
     liftIO $ putStrLn "#firing eadd"
-    mToPerform <- Host.fireEventsAndRead [t :=> Identity ()] $ sequence =<< Host.readEvent eventToPerformHandle
+    mToPerform <- Host.fireEventsAndRead [addTrigger :=> Identity ()] $ Host.readEvent eventToPerformHandle
     case mToPerform of
       Nothing -> return ()
       Just toPerform -> do
         responses <- Host.runHostFrame $ DMap.traverseWithKey (\_ v -> Identity <$> v) toPerform
-        mrt <- readRef responseTrigger
-        let followupEventTriggers = case mrt of
-              Just rt -> [rt :=> Identity responses]
-              Nothing -> []
-        Host.fireEventsAndRead followupEventTriggers $ return ()
+        Host.fireEventsAndRead [responseTrigger :=> Identity responses] $ return ()
         return ()
 
 data Tell a where

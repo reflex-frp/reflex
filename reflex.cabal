@@ -1,6 +1,6 @@
 cabal-version:      1.22
 name:               reflex
-version:            0.10.0.0
+version:            0.11.0.0
 license:            BSD3
 license-file:       LICENSE
 maintainer:         ryan.trinkle@gmail.com
@@ -247,7 +247,6 @@ test-suite EventWriterT
       , lens
       , these
       , reflex
-      , ref-tf
 
     if flag(split-these)
         build-depends: these-lens
@@ -264,7 +263,6 @@ test-suite DynamicWriterT
       , dependent-sum
       , patch
       , reflex
-      , ref-tf
       , tasty
       , tasty-hunit
       , these
@@ -284,7 +282,6 @@ test-suite DebugCycles
       , lens
       , these
       , reflex
-      , ref-tf
       , witherable
 
     if flag(split-these)
@@ -312,7 +309,6 @@ test-suite RequesterT
       , dependent-sum
       , lens
       , mtl
-      , ref-tf
       , reflex
       , text
       , these
@@ -340,7 +336,6 @@ test-suite Adjustable
       , containers
       , dependent-sum
       , reflex
-      , ref-tf
       , these
 
 test-suite QueryT
@@ -418,7 +413,6 @@ test-suite rootCleanup
       , dependent-sum
       , mtl
       , reflex
-      , ref-tf
       , these
 
 test-suite runHostFrame
@@ -458,7 +452,6 @@ test-suite behaviorLeak
         base >= 4.11 && < 4.23
       , dependent-sum
       , reflex
-      , ref-tf
       , primitive
 
 test-suite collectedSubscriber
@@ -471,6 +464,21 @@ test-suite collectedSubscriber
         base >= 4.11 && < 4.23
       , containers
       , dependent-sum
+      , reflex
+      , tasty
+      , tasty-hunit
+    other-modules:
+
+test-suite hostTriggerChecks
+    type:             exitcode-stdio-1.0
+    main-is:          hostTriggerChecks.hs
+    hs-source-dirs:   test
+    default-language: Haskell2010
+    ghc-options:      -Wall -O2 -rtsopts
+    build-depends:
+        base >= 4.11 && < 4.23
+      , dependent-sum
+      , ref-tf
       , reflex
       , tasty
       , tasty-hunit
@@ -496,6 +504,7 @@ benchmark spider-bench
       , dependent-sum
       , ref-tf
       , mtl
+      , primitive
       , reflex
       , split
       , stm

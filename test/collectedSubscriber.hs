@@ -11,8 +11,7 @@ import Control.Concurrent (newEmptyMVar, putMVar, tryTakeMVar, yield)
 import Control.Exception (evaluate)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
-import Data.Dependent.Sum (DSum ((:=>)))
-import Data.Functor.Identity (Identity (..))
+import Data.Dependent.Sum ((==>))
 import Data.Functor.Misc (Const2 (..))
 import Data.IORef (IORef, mkWeakIORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.IntMap as IntMap
@@ -36,7 +35,7 @@ collectTheOnlySubscriberThen
 collectTheOnlySubscriberThen build steps = do
   setupCount <- newIORef (0 :: Int)
   (finalCount, keep) <- runSpiderHost $ do
-    root <- newEventWithTrigger $ \_ -> do
+    (root, _) <- newEventWithTrigger $ \_ -> do
       modifyIORef' setupCount succ
       pure $ modifyIORef' setupCount pred
     case build root of
@@ -139,7 +138,7 @@ unsubscribedSwitchReleasesBehavior :: TestTree
 unsubscribedSwitchReleasesBehavior =
   testCase "an unsubscribed switch does not retain what its behavior captured or read" $ do
     (subscription, weakCaptured) <- runSpiderHost $ do
-      (updates, _) <- newEventWithTriggerRef
+      (updates, _) <- newEventAndTrigger
       runHostFrame $ do
         held <- hold 0 updates
         subscribeSwitchOverPull held updates
@@ -154,12 +153,12 @@ unsubscribedSwitchIsNotInvalidated :: TestTree
 unsubscribedSwitchIsNotInvalidated =
   testCase "an update of a hold that an unsubscribed switch read does not invalidate the switch" $
     runSpiderHost $ do
-      (updates, updatesTriggerRef) <- newEventWithTriggerRef
+      (updates, updatesTrigger) <- newEventAndTrigger
       (subscription, _) <- runHostFrame $ do
         held <- hold 0 updates
         subscribeSwitchOverPull held updates
       liftIO $ S.unsubscribe subscription
-      fireEventRef updatesTriggerRef 1
+      fireEvents [updatesTrigger ==> 1]
       _ <- liftIO $ evaluate subscription
       pure ()
 
@@ -173,11 +172,11 @@ mergeUnsubscribedAfterItsPatchChangedItsHeight =
     "a merge whose patch changes its height in the frame in which its subscriber drops it"
     [ testCase (patchName <> ", " <> dropName) $ do
         occurrence <- runSpiderHost $ do
-          (input, inputTriggerRef) <- newEventWithTriggerRef
+          (input, inputTrigger) <- newEventAndTrigger
           handle <- runHostFrame $ do
             members <- holdIncremental (IntMap.singleton 0 input) (patchOnInput input <$ input)
             subscribeEvent =<< dropOnInput input (sum <$> mergeIntIncremental members)
-          fireEventRefAndRead inputTriggerRef 1 handle
+          fireEventsAndRead [inputTrigger ==> 1] $ readEvent handle
         occurrence @?= Just 1
     | (patchName, patchOnInput) <-
         [ ("the patch removes the only member", \_ -> PatchIntMap (IntMap.singleton 0 Nothing))
@@ -208,12 +207,12 @@ coincidenceUnsubscribedAfterItRaisedItsHeight =
     "a coincidence that raised its height, and whose subscriber unsubscribes in the same frame"
     [ testCase name $ do
         occurrence <- runSpiderHost $ do
-          (input, inputTriggerRef) <- newEventWithTriggerRef
+          (input, inputTrigger) <- newEventAndTrigger
           handle <- runHostFrame $ do
             -- A merge of the input is higher than the input.
             let raised = coincidence $ leftmost [input] <$ input
             subscribeEvent =<< dropAtFirstOccurrence input raised
-          fireEventRefAndRead inputTriggerRef 1 handle
+          fireEventsAndRead [inputTrigger ==> 1] $ readEvent handle
         occurrence @?= Just 1
     | (name, dropAtFirstOccurrence) <-
         [ ("a headE of a merge unsubscribes in the propagation", \_ e -> headE $ leftmost [e])
