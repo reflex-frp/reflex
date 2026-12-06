@@ -18,5 +18,10 @@ constraint-set old-these
 constraint-set debug-propagation
   constraints: reflex +debug-propagation
 
+constraint-set debug-frame
+  constraints: reflex +debug-frame
+  tests: True
+  run-tests: True
+
 constraint-set debug-cycles
   constraints: reflex +debug-cycles
