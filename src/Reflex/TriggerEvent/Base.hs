@@ -35,8 +35,8 @@ import Reflex.Host.Class
 import Reflex.PerformEvent.Class
 import Reflex.TriggerEvent.Class
 
--- | A value with which to fire an 'Event', as well as a callback to invoke
--- after its propagation has completed.
+-- | The value of an occurrence, and an action to run after the frame in which
+-- it occurs.
 data TriggerInvocation a = TriggerInvocation a (IO ())
 
 -- | A basic implementation of 'TriggerEvent'.
@@ -46,7 +46,7 @@ newtype TriggerEventT t m a = TriggerEventT {unTriggerEventT :: ReaderT ([DSum (
 -- | Run a 'TriggerEventT' action.  The function gets the 'TriggerInvocation's
 -- of each call of a trigger function, on the thread of that call.  It should
 -- queue them, for example with 'Control.Concurrent.Chan.writeChan', for the
--- thread that fires their 'EventTrigger's.
+-- thread that runs the frames in which they occur.
 runTriggerEventT :: TriggerEventT t m a -> ([DSum (EventTrigger t) TriggerInvocation] -> IO ()) -> m a
 runTriggerEventT = runReaderT . unTriggerEventT
 

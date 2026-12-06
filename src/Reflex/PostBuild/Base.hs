@@ -8,8 +8,6 @@
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE UndecidableInstances #-}
 
--- | This module defines 'PostBuildT', the standard implementation of
--- 'PostBuild'.
 module Reflex.PostBuild.Base
   ( PostBuildT (..)
   , runPostBuildT
@@ -37,7 +35,9 @@ import Reflex.Host.Class
 import Reflex.PerformEvent.Class
 import Reflex.TriggerEvent.Class
 
--- | Provides a basic implementation of 'PostBuild'.
+{-# DEPRECATED PostBuildT "Will be deleted in a future release, as PostBuild is deprecated" #-}
+{-# DEPRECATED runPostBuildT "Will be deleted in a future release, as PostBuild is deprecated" #-}
+
 newtype PostBuildT t m a = PostBuildT {unPostBuildT :: m a}
   deriving
     ( Applicative
