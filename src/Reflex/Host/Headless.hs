@@ -63,7 +63,7 @@ runHeadlessApp guest =
     -- Fold used both for the initial settle and for every event frame: stop as
     -- soon as the guest's shutdown 'Event' occurs, otherwise keep draining.
     let untilShutdown handle () = do
-          mExit <- sequence =<< readEvent handle
+          mExit <- readEvent handle
           pure $ maybe (Right ()) Left mExit
     (_, shutdownEventHandle, shutdownImmediately, fc) <-
       hostPerformEventTAndRead

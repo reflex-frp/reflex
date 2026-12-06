@@ -35,8 +35,7 @@ main =
                   <$> subscribeEvent (select selector (Const2 1 :: Const2 Int Int Int))
                   <*> subscribeEvent (select selector (Const2 2 :: Const2 Int Int Int))
             triggers <- liftIO $ readIORef triggersRef
-            let readHandle handle = readEvent handle >>= sequence
             fireEventsAndRead [triggers Map.! 1 :=> Identity 10, triggers Map.! 2 :=> Identity 20] $
-              (,) <$> readHandle handle1 <*> readHandle handle2
+              (,) <$> readEvent handle1 <*> readEvent handle2
           occurrences @?= (Just 10, Just 20)
       ]

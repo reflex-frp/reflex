@@ -47,7 +47,7 @@ triggerKeptAcrossTeardownReachesNewSubscribers =
       liftIO collectAndSettle
       torndown <- isNothing <$> readRef triggerRef
       handle <- runHostFrame $ subscribeEvent e
-      occurrence <- fireEventsAndRead [keptTrigger ==> 1] $ sequence =<< readEvent handle
+      occurrence <- fireEventsAndRead [keptTrigger ==> 1] $ readEvent handle
       pure (torndown, occurrence)
     assertBool "the event was torn down before the frame" torndown
     assertEqual "occurrence read through the handle" (Just 1) occurrence
@@ -139,7 +139,7 @@ fireOuterAndInner
   -> SpiderHost Global (Maybe Int)
 fireOuterAndInner handle outerTrigger innerTrigger =
   fireEventsAndRead (catMaybes [(==> 1) <$> outerTrigger, (==> 2) <$> innerTrigger]) $
-    sequence =<< readEvent handle
+    readEvent handle
 
 collectAndSettle :: IO ()
 collectAndSettle = do

@@ -176,7 +176,7 @@ mergeUnsubscribedAfterItsPatchChangedItsHeight =
           handle <- runHostFrame $ do
             members <- holdIncremental (IntMap.singleton 0 input) (patchOnInput input <$ input)
             subscribeEvent =<< dropOnInput input (sum <$> mergeIntIncremental members)
-          fireEventsAndRead [inputTrigger ==> 1] $ sequence =<< readEvent handle
+          fireEventsAndRead [inputTrigger ==> 1] $ readEvent handle
         occurrence @?= Just 1
     | (patchName, patchOnInput) <-
         [ ("the patch removes the only member", \_ -> PatchIntMap (IntMap.singleton 0 Nothing))
@@ -212,7 +212,7 @@ coincidenceUnsubscribedAfterItRaisedItsHeight =
             -- A merge of the input is higher than the input.
             let raised = coincidence $ leftmost [input] <$ input
             subscribeEvent =<< dropAtFirstOccurrence input raised
-          fireEventsAndRead [inputTrigger ==> 1] $ sequence =<< readEvent handle
+          fireEventsAndRead [inputTrigger ==> 1] $ readEvent handle
         occurrence @?= Just 1
     | (name, dropAtFirstOccurrence) <-
         [ ("a headE of a merge unsubscribes in the propagation", \_ e -> headE $ leftmost [e])

@@ -287,4 +287,4 @@ instance MonadReflexHost t m => MonadReflexHost (ProfiledTimeline t) (ProfiledM 
   hostFrameAndRead build getTriggers readPhase = lift $ hostFrameAndRead (coerce build) (runProfiledM . getTriggers) (runProfiledM . readPhase)
 
 instance MonadReadEvent t m => MonadReadEvent (ProfiledTimeline t) (ProfiledM m) where
-  readEvent = lift . fmap coerce . readEvent
+  readEvent = lift . readEvent

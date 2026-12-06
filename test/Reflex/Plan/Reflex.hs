@@ -20,7 +20,6 @@ module Reflex.Plan.Reflex
   , readSchedule
   , readSchedule_
   , testSchedule
-  , readEvent'
   , makeDense
   , runTestE
   , runTestB
@@ -109,9 +108,6 @@ triggerFrame :: (MonadReflexHost t m, MonadIORef m, NFData a) => ReadPhase m a -
 triggerFrame readResult _ occs = do
   liftIO . evaluate . force =<< fireEventsAndRead (map firingTrigger occs) readResult
 
-readEvent' :: MonadReadEvent t m => EventHandle t a -> m (Maybe a)
-readEvent' = readEvent >=> sequenceA
-
 -- Convenience functions for running tests producing Events/Behaviors
 
 -- | Iterate the schedule for frames 1..n (frame 0 is handled separately
@@ -137,4 +133,4 @@ runTestB :: (MonadReflexHost t m, MonadIORef m, NFData a) => Plan t (Behavior t 
 runTestB (Plan p) = runTest (do (b, s) <- runStateT p mempty; pure (s, b)) sample
 
 runTestE :: (MonadReflexHost t m, MonadIORef m, NFData a) => Plan t (Event t a) -> m (IntMap (Maybe a))
-runTestE (Plan p) = runTest (do (e, s) <- runStateT p mempty; h <- subscribeEvent e; pure (s, h)) readEvent'
+runTestE (Plan p) = runTest (do (e, s) <- runStateT p mempty; h <- subscribeEvent e; pure (s, h)) readEvent

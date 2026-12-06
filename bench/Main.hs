@@ -157,4 +157,4 @@ fireAndRead
   -> EventHandle (SpiderTimeline Global) b
   -> SpiderHost Global (Maybe b)
 fireAndRead trigger val subd =
-  fireEventsAndRead [trigger :=> Identity val] $ readEvent subd >>= sequence
+  fireEventsAndRead [trigger :=> Identity val] $ readEvent subd
