@@ -37,7 +37,6 @@ import Reflex.Adjustable.Class
 import Reflex.Class
 import Reflex.Host.Class
 import Reflex.PerformEvent.Class
-import Reflex.PostBuild.Class
 import Reflex.TriggerEvent.Class
 
 -- | A value with which to fire an 'Event', as well as a callback to invoke
@@ -73,10 +72,6 @@ instance PerformEvent t m => PerformEvent t (TriggerEventT t m) where
   performEvent_ e = lift $ performEvent_ e
   {-# INLINEABLE performEvent #-}
   performEvent e = lift $ performEvent e
-
-instance PostBuild t m => PostBuild t (TriggerEventT t m) where
-  {-# INLINEABLE getPostBuild #-}
-  getPostBuild = lift getPostBuild
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (TriggerEventT t m) where
   {-# INLINEABLE newEventWithTrigger #-}

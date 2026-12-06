@@ -61,7 +61,6 @@ import Reflex.Dynamic
 import Reflex.EventWriter.Class
 import Reflex.Host.Class
 import Reflex.PerformEvent.Class
-import Reflex.PostBuild.Class
 import Reflex.Requester.Class
 import Reflex.TriggerEvent.Class
 
@@ -297,7 +296,6 @@ newtype RequesterT t request (response :: Type -> Type) m a = RequesterT {unRequ
 
 deriving instance MonadSample t m => MonadSample t (RequesterT t request response m)
 deriving instance MonadHold t m => MonadHold t (RequesterT t request response m)
-deriving instance PostBuild t m => PostBuild t (RequesterT t request response m)
 deriving instance TriggerEvent t m => TriggerEvent t (RequesterT t request response m)
 
 instance EventWriter t w m => EventWriter t w (RequesterT t request response m) where

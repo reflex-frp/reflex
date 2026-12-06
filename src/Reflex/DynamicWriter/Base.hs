@@ -52,7 +52,6 @@ import Reflex.DynamicWriter.Class
 import Reflex.EventWriter.Class (EventWriter, tellEvent)
 import Reflex.Host.Class
 import Reflex.PerformEvent.Class
-import Reflex.PostBuild.Class
 import Reflex.Query.Class
 import Reflex.Requester.Class
 import Reflex.TriggerEvent.Class
@@ -155,9 +154,6 @@ instance TriggerEvent t m => TriggerEvent t (DynamicWriterT t w m) where
   newTriggerEvent = lift newTriggerEvent
   newTriggerEventWithOnComplete = lift newTriggerEventWithOnComplete
   newEventWithLazyTriggerWithOnComplete = lift . newEventWithLazyTriggerWithOnComplete
-
-instance PostBuild t m => PostBuild t (DynamicWriterT t w m) where
-  getPostBuild = lift getPostBuild
 
 instance MonadState s m => MonadState s (DynamicWriterT t w m) where
   get = lift get

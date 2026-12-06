@@ -60,7 +60,6 @@ import Reflex.EventWriter.Base
 import Reflex.EventWriter.Class
 import Reflex.Host.Class
 import Reflex.PerformEvent.Class
-import Reflex.PostBuild.Class
 import Reflex.Query.Class
 import Reflex.Requester.Class
 import Reflex.TriggerEvent.Class
@@ -74,9 +73,14 @@ deriving instance MonadSample t m => MonadSample t (QueryT t q m)
 runQueryT :: (MonadHold t m, Commutative q, Group q, Reflex t) => QueryT t q m a -> Dynamic t (QueryResult q) -> m (a, Incremental t (AdditivePatch q))
 runQueryT (QueryT a) qr = do
   ((r, bs), es) <- runReaderT (runEventWriterT (runStateT a mempty)) qr
-  v0 <- foldlM (\b c -> (b <>) <$> sample c) mempty bs
-  inc <- holdIncremental v0 (fmapCheap AdditivePatch es)
-  return (r, inc)
+  queriesAtBuild <- buildDynamic (foldlM (\b c -> (b <>) <$> sample c) mempty bs) never
+  queriesSinceBuild <- holdIncremental mempty (fmapCheap AdditivePatch es)
+  return
+    ( r
+    , unsafeBuildIncremental
+        ((<>) <$> sample (current queriesAtBuild) <*> sample (currentIncremental queriesSinceBuild))
+        (fmapCheap AdditivePatch es)
+    )
 
 newtype QueryTLoweredResult t q v = QueryTLoweredResult (v, [Behavior t q])
 
@@ -278,9 +282,6 @@ instance MFunctor (QueryT t q) where
 instance PrimMonad m => PrimMonad (QueryT t q m) where
   type PrimState (QueryT t q m) = PrimState m
   primitive = lift . primitive
-
-instance PostBuild t m => PostBuild t (QueryT t q m) where
-  getPostBuild = lift getPostBuild
 
 instance MonadAsyncException m => MonadAsyncException (QueryT t q m) where
   mask f = QueryT $ mask $ \unMask -> unQueryT $ f $ QueryT . unMask . unQueryT

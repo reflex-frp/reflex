@@ -48,7 +48,6 @@ import Reflex.DynamicWriter.Class (DynamicWriter, tellDyn)
 import Reflex.EventWriter.Class (EventWriter, tellEvent)
 import Reflex.Host.Class
 import Reflex.PerformEvent.Class
-import Reflex.PostBuild.Class
 import Reflex.Query.Class
 import Reflex.Requester.Class
 import Reflex.TriggerEvent.Class
@@ -226,9 +225,6 @@ instance PerformEvent t m => PerformEvent t (EventWriterT t w m) where
   type Performable (EventWriterT t w m) = Performable m
   performEvent_ = lift . performEvent_
   performEvent = lift . performEvent
-
-instance PostBuild t m => PostBuild t (EventWriterT t w m) where
-  getPostBuild = lift getPostBuild
 
 instance TriggerEvent t m => TriggerEvent t (EventWriterT t w m) where
   newTriggerEvent = lift newTriggerEvent

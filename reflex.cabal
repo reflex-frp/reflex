@@ -366,6 +366,8 @@ test-suite QueryT
       , patch
       , ref-tf
       , reflex
+      , tasty
+      , tasty-hunit
       , these
 
     if flag(split-these)
