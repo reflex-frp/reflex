@@ -20,6 +20,7 @@
 -- 'Requester'.
 module Reflex.Requester.Base.Internal where
 
+import Control.Applicative.Backwards (Backwards (..))
 import Control.Monad
 import Control.Monad.Catch (MonadCatch, MonadMask, MonadThrow)
 import Control.Monad.Exception
@@ -156,9 +157,8 @@ traverseTagMapWithKey f (TagMap m) = TagMap <$> IntMap.traverseWithKey g m
     g :: Int -> Any -> t Any
     g k v = (unsafeCoerce :: g a -> Any) <$> f (MyTag k) ((unsafeCoerce :: Any -> f a) v)
 
--- | Runs in reverse to accommodate for the fact that we accumulate it in reverse
 traverseRequesterData :: forall m request response. Applicative m => (forall a. request a -> m (response a)) -> RequesterData request -> m (RequesterData response)
-traverseRequesterData f (RequesterData m) = RequesterData <$> traverseTagMapWithKey go m -- TODO: reverse this, since our tags are in reverse order
+traverseRequesterData f (RequesterData m) = RequesterData <$> forwards (traverseTagMapWithKey (\k e -> Backwards (go k e)) m)
   where
     go :: forall x. MyTag x -> Entry request x -> m (Entry response x)
     go k (Entry request) =
