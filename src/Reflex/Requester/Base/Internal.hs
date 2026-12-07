@@ -145,7 +145,7 @@ singletonTagMap :: forall f a. MyTag a -> f a -> TagMap f
 singletonTagMap (MyTag k) v = TagMap $ IntMap.singleton k $ (unsafeCoerce :: f a -> Any) v
 
 tagMapToList :: forall f. TagMap f -> [DSum MyTag f]
-tagMapToList (TagMap m) = f <$> IntMap.toList m
+tagMapToList (TagMap m) = f <$> IntMap.toDescList m
   where
     f :: (Int, Any) -> DSum MyTag f
     f (k, v) = MyTag k :=> (unsafeCoerce :: Any -> f a) v
@@ -156,9 +156,9 @@ traverseTagMapWithKey f (TagMap m) = TagMap <$> IntMap.traverseWithKey g m
     g :: Int -> Any -> t Any
     g k v = (unsafeCoerce :: g a -> Any) <$> f (MyTag k) ((unsafeCoerce :: Any -> f a) v)
 
--- | Runs in reverse to accommodate for the fact that we accumulate it in reverse
+-- | Runs the requests in the order they were made.
 traverseRequesterData :: forall m request response. Applicative m => (forall a. request a -> m (response a)) -> RequesterData request -> m (RequesterData response)
-traverseRequesterData f (RequesterData m) = RequesterData <$> traverseTagMapWithKey go m -- TODO: reverse this, since our tags are in reverse order
+traverseRequesterData f (RequesterData m) = RequesterData <$> traverseTagMapWithKey go m
   where
     go :: forall x. MyTag x -> Entry request x -> m (Entry response x)
     go k (Entry request) =
@@ -275,7 +275,7 @@ instance GCompare (MyTagWrap f) where
       GT -> GGT
 
 data RequesterState t (request :: Type -> Type) = RequesterState
-  { _requesterState_nextMyTag :: {-# UNPACK #-} !Int -- Starts at -4 and goes down by 4 each time, to accommodate two 'type' bits at the bottom
+  { _requesterState_nextMyTag :: {-# UNPACK #-} !Int -- Starts at 0 and goes up by 4 each time, to accommodate two 'type' bits at the bottom
   , _requesterState_requests :: ![(Int, Event t Any)]
   }
 
@@ -323,10 +323,10 @@ runRequesterT
   -> m (a, Event t (RequesterData request)) -- TODO: we need to hide these 'MyTag's here, because they're unsafe to mix in the wild
 runRequesterT (RequesterT a) responses = do
   (result, s) <-
-    runReaderT (runStateT a $ RequesterState (-4) [])
+    runReaderT (runStateT a $ RequesterState 0 [])
       $ fanInt
       $ coerceEvent responses
-  return (result, fmapCheap (RequesterData . TagMap) $ mergeInt $ IntMap.fromDistinctAscList $ _requesterState_requests s)
+  return (result, fmapCheap (RequesterData . TagMap) $ mergeInt $ IntMap.fromDistinctAscList $ reverse $ _requesterState_requests s)
 
 -- | Map a function over the request and response of a 'RequesterT'
 withRequesterT
@@ -364,7 +364,7 @@ tagRequest req = do
   RequesterT
     $ put
     $ RequesterState
-      { _requesterState_nextMyTag = _requesterState_nextMyTag old - 0x4
+      { _requesterState_nextMyTag = _requesterState_nextMyTag old + 0x4
       , _requesterState_requests = (n, (unsafeCoerce :: Event t (Entry request x) -> Event t Any) req) : _requesterState_requests old
       }
   return t
