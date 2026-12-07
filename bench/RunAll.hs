@@ -78,7 +78,7 @@ benchFiring runHost tc n = runHost $ do
   case tc of
     TestE _ p -> do
       (h, s) <- setupFiring p
-      runIterations $ readSchedule_ s $ readEvent' h
+      runIterations $ readSchedule_ s $ readEvent h
     TestB _ p -> do
       (b, s) <- runPlan p
       runIterations $ readSchedule_ (makeDense s) $ sample b

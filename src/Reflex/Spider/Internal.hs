@@ -1663,17 +1663,19 @@ coincidenceUncachedImpl outer = Event $ \sub -> do
 -- 'runHostFrameFireAndRead', after the build and hold-init phases.
 propagateAndRead :: forall x b. HasSpiderTimeline x => [DSum (RootTrigger x) Identity] -> EventM x b -> EventM x b
 propagateAndRead roots after = do
-  forM_ roots $ \(RootTrigger (_, occRef, k) :=> a) -> do
+  forM_ roots $ \(RootTrigger occRef subscribedRef k :=> occurrence@(Identity a)) -> do
     occBefore <- liftIO $ do
       occBefore <- readIORef occRef
       when debugFrame
         $ debugOccurrence "propagateAndRead: one trigger fired twice in one frame"
         $ DMap.lookup k occBefore
-      writeIORef occRef $! DMap.insert k a occBefore
+      writeIORef occRef $! DMap.insert k occurrence occBefore
       return occBefore
     when (DMap.null occBefore) $ scheduleRootClear occRef
-  forM_ roots $ \(RootTrigger (subscribersRef, _, _) :=> Identity a) ->
-    propagate a subscribersRef
+    subscribed <- liftIO $ do
+      entry <- DMap.lookup k <$> readIORef subscribedRef
+      maybe (pure Nothing) (deRefWeak . rootKeySubscribed) entry
+    for_ subscribed $ propagate a . rootSubscribedSubscribers
   delayedRef <- asksEventEnv eventEnvDelayedMerges
   let go = do
         delayed <- liftIO $ readIORef delayedRef
@@ -1898,7 +1900,7 @@ subscribeAndReadRoot k r sub = do
         for_ entry $ runRootKeyTeardown (rootSubscribed r) . rootKeyTeardown
         subscribers <- WeakBag.empty
         tracePropagate (Proxy :: Proxy x) "subscribeAndReadRoot: calling rootInit"
-        teardown <- rootInit r k $ RootTrigger (subscribers, rootOccurrence r, k)
+        teardown <- rootInit r k $ RootTrigger (rootOccurrence r) (rootSubscribed r) k
         nid <- newNodeId
         let !subscribed =
               RootSubscribed
@@ -2776,7 +2778,6 @@ instance HasSpiderTimeline x => Reflex.Class.MonadHold (SpiderTimeline x) (Refle
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadSubscribeEvent (SpiderTimeline x) (SpiderHostFrame x) where
   {-# INLINEABLE subscribeEvent #-}
   subscribeEvent e = SpiderHostFrame $ do
-    -- TODO: Unsubscribe eventually (manually and/or with weak ref)
     val <- liftIO $ newIORef Nothing
     let recordOccurrence = setOccurrence "subscribeEvent" val
     SubscribeResult subscription occ <- subscribeAndRead (unSpiderEvent e) $ terminalSubscriber recordOccurrence
@@ -2795,37 +2796,40 @@ instance HasSpiderTimeline x => Reflex.Host.Class.ReflexHost (SpiderTimeline x) 
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReadEvent (SpiderTimeline x) (Reflex.Spider.Internal.ReadPhase x) where
   {-# NOINLINE readEvent #-}
-  readEvent h = Reflex.Spider.Internal.ReadPhase $ fmap (fmap return) $ liftIO $ do
+  readEvent h = Reflex.Spider.Internal.ReadPhase $ liftIO $ do
     result <- readIORef $ spiderEventHandleValue h
     touch h
     return result
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexCreateTrigger (SpiderTimeline x) (SpiderHost x) where
-  newEventWithTrigger = SpiderHost . fmap SpiderEvent . newEventWithTriggerIO
+  newEventWithTrigger f = SpiderHost $ do
+    (e, trigger) <- newEventWithTriggerIO f
+    return (SpiderEvent e, trigger)
   newFanEventWithTrigger f = SpiderHost $ do
-    es <- newFanEventWithTriggerIO f
-    return $ Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es
+    (es, triggers) <- newFanEventWithTriggerIO f
+    return (Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es, triggers)
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexCreateTrigger (SpiderTimeline x) (SpiderHostFrame x) where
-  newEventWithTrigger = SpiderHostFrame . EventM . liftIO . fmap SpiderEvent . newEventWithTriggerIO
+  newEventWithTrigger f = SpiderHostFrame $ EventM $ liftIO $ do
+    (e, trigger) <- newEventWithTriggerIO f
+    return (SpiderEvent e, trigger)
   newFanEventWithTrigger f = SpiderHostFrame $ EventM $ liftIO $ do
-    es <- newFanEventWithTriggerIO f
-    return $ Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es
+    (es, triggers) <- newFanEventWithTriggerIO f
+    return (Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es, triggers)
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexHost (SpiderTimeline x) (SpiderHost x) where
   {-# SPECIALIZE instance Reflex.Host.Class.MonadReflexHost (SpiderTimeline Global) (SpiderHost Global) #-}
   type ReadPhase (SpiderHost x) = Reflex.Spider.Internal.ReadPhase x
-  hostFrameAndRead build getTriggers readPhase = runHostFrameFireAndRead (runSpiderHostFrame build) (runSpiderHostFrame . getTriggers) (\a -> let Reflex.Spider.Internal.ReadPhase r = readPhase a in r)
+  hostFrameAndRead = runHostFrameFireAndRead . runSpiderHostFrame
 
-runHostFrameFireAndRead :: forall x a b. HasSpiderTimeline x => EventM x a -> (a -> EventM x [DSum (RootTrigger x) Identity]) -> (a -> EventM x b) -> SpiderHost x b
-runHostFrameFireAndRead build getTriggers readPhase = do
+runHostFrameFireAndRead :: forall x a. HasSpiderTimeline x => EventM x ([DSum (RootTrigger x) Identity], Reflex.Spider.Internal.ReadPhase x a) -> SpiderHost x a
+runHostFrameFireAndRead build = do
   let t = spiderTimeline :: SpiderTimelineEnv x
   SpiderHost $ withMVar (_spiderTimeline_lock (unSTE t)) $ \_ -> unSpiderHost $ runFrame $ do
-    a <- build
+    (roots, Reflex.Spider.Internal.ReadPhase readPhase) <- build
     env <- asksEventEnv id
     runHoldInits (eventEnvHoldInits env) (eventEnvDynInits env) (eventEnvMergeInits env)
-    roots <- getTriggers a
-    propagateAndRead roots (readPhase a)
+    propagateAndRead roots readPhase
 
 unsafeNewSpiderTimelineEnv :: forall x. IO (SpiderTimelineEnv x)
 unsafeNewSpiderTimelineEnv = do
@@ -2933,7 +2937,8 @@ instance HasSpiderTimeline x => R.Reflex (SpiderTimeline x) where
   {-# INLINE fanInt #-}
   fanInt e = R.EventSelectorInt $ SpiderEvent . selectInt (fanInt (unSpiderEvent e))
 
-data RootTrigger x a = forall k. GCompare k => RootTrigger (WeakBag (Subscriber x a), IORef (DMap k Identity), k a)
+data RootTrigger x a
+  = forall k. GCompare k => RootTrigger !(IORef (DMap k Identity)) !(IORef (DMap k (RootKey x))) !(k a)
 
 data SpiderEventHandle x a = SpiderEventHandle
   { spiderEventHandleSubscription :: EventSubscription x
@@ -2990,12 +2995,15 @@ instance Monad (SpiderHostFrame x) where
   fail s = SpiderHostFrame $ fail s
 #endif
 
-newEventWithTriggerIO :: forall x a. HasSpiderTimeline x => (RootTrigger x a -> IO (IO ())) -> IO (Event x a)
+newEventWithTriggerIO :: forall x a. HasSpiderTimeline x => (RootTrigger x a -> IO (IO ())) -> IO (Event x a, RootTrigger x a)
 newEventWithTriggerIO f = do
-  es <- newFanEventWithTriggerIO $ \Refl -> f
-  return $ select es Refl
+  (es, triggers) <- newFanEventWithTriggerIO $ \Refl -> f
+  return (select es Refl, Reflex.Host.Class.selectTrigger triggers Refl)
 
-newFanEventWithTriggerIO :: (HasSpiderTimeline x, GCompare k) => (forall a. k a -> RootTrigger x a -> IO (IO ())) -> IO (EventSelector x k)
+newFanEventWithTriggerIO
+  :: (HasSpiderTimeline x, GCompare k)
+  => (forall a. k a -> RootTrigger x a -> IO (IO ()))
+  -> IO (EventSelector x k, Reflex.Host.Class.TriggerSelector (SpiderTimeline x) k)
 newFanEventWithTriggerIO f = do
   occRef <- newIORef DMap.empty
   subscribedRef <- newIORef DMap.empty
@@ -3007,7 +3015,7 @@ newFanEventWithTriggerIO f = do
           , rootInit = f
           , rootNode = node
           }
-  return $ EventSelector $ \k -> eventRoot k r
+  return (EventSelector $ \k -> eventRoot k r, Reflex.Host.Class.TriggerSelector $ RootTrigger occRef subscribedRef)
 
 newtype ReadPhase x a = ReadPhase (EventM x a) deriving (Applicative, Functor, Monad, MonadFix)
 

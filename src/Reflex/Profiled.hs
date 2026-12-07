@@ -226,9 +226,7 @@ instance PerformEvent t m => PerformEvent (ProfiledTimeline t) (ProfiledM m) whe
   performEvent = lift . fmap coerce . performEvent . coerce
 
 instance TriggerEvent t m => TriggerEvent (ProfiledTimeline t) (ProfiledM m) where
-  newTriggerEvent = first coerce <$> lift newTriggerEvent
-  newTriggerEventWithOnComplete = first coerce <$> lift newTriggerEventWithOnComplete
-  newEventWithLazyTriggerWithOnComplete f = coerce <$> lift (newEventWithLazyTriggerWithOnComplete f)
+  newTriggerEventWithSetup setup = first coerce <$> lift (newTriggerEventWithSetup setup)
 
 instance BehaviorWriter t w m => BehaviorWriter (ProfiledTimeline t) w (ProfiledM m) where
   tellBehavior = lift . tellBehavior . coerce
@@ -258,10 +256,12 @@ instance MonadRef m => MonadRef (ProfiledM m) where
   writeRef r = lift . writeRef r
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger (ProfiledTimeline t) (ProfiledM m) where
-  newEventWithTrigger = lift . fmap coerce . newEventWithTrigger
+  newEventWithTrigger f = do
+    (e, trigger) <- lift $ newEventWithTrigger f
+    return (coerce e, trigger)
   newFanEventWithTrigger f = do
-    es <- lift $ newFanEventWithTrigger f
-    return $ EventSelector $ \k -> coerce $ select es k
+    (es, triggers) <- lift $ newFanEventWithTrigger f
+    return (EventSelector $ \k -> coerce $ select es k, TriggerSelector (selectTrigger triggers))
 
 instance MonadReader r m => MonadReader r (ProfiledM m) where
   ask = lift ask
@@ -282,7 +282,7 @@ instance PrimMonad m => PrimMonad (ProfiledM m) where
 
 instance MonadReflexHost t m => MonadReflexHost (ProfiledTimeline t) (ProfiledM m) where
   type ReadPhase (ProfiledM m) = ProfiledM (ReadPhase m)
-  hostFrameAndRead build getTriggers readPhase = lift $ hostFrameAndRead (coerce build) (runProfiledM . getTriggers) (runProfiledM . readPhase)
+  hostFrameAndRead build = lift $ hostFrameAndRead $ fmap runProfiledM <$> runProfiledM build
 
 instance MonadReadEvent t m => MonadReadEvent (ProfiledTimeline t) (ProfiledM m) where
-  readEvent = lift . fmap coerce . readEvent
+  readEvent = lift . readEvent

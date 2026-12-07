@@ -77,8 +77,8 @@ testTimeline
   -> (Map Int a, Map Int b)
   -> (forall m t. (MonadReflexHost t m, MonadIO m, MonadRef m, Ref m ~ Ref IO) => m (Map Int c, Map Int d))
 testTimeline builder (bMap, eMap) = do
-  (re, reTrigger) <- newEventWithTriggerRef
-  (rb, rbTrigger) <- newEventWithTriggerRef
+  (re, reTrigger) <- newEventAndTrigger
+  (rb, rbTrigger) <- newEventAndTrigger
   (b, b', e'Handle) <- runHostFrame $ do
     b <- hold (error "testTimeline: No value for input behavior yet") rb
     (b', e') <- builder (b, re)
@@ -87,14 +87,10 @@ testTimeline builder (bMap, eMap) = do
   let times = relevantTestingTimes (bMap, eMap)
   liftIO performGC
   outputs <- forM times $ \t -> do
-    forM_ (Map.lookup t bMap) $ \val -> mapM_ (\rbt -> fireEvents [rbt :=> Identity val]) =<< readRef rbTrigger
+    forM_ (Map.lookup t bMap) $ \val -> fireEvents [rbTrigger :=> Identity val]
     bOutput <- runHostFrame $ sample b'
-    eOutput <- fmap join $ forM (Map.lookup t eMap) $ \val -> do
-      mret <- readRef reTrigger
-      let firing = case mret of
-            Just ret -> [ret :=> Identity val]
-            Nothing -> []
-      fireEventsAndRead firing $ sequence =<< readEvent e'Handle
+    eOutput <- fmap join $ forM (Map.lookup t eMap) $ \val ->
+      fireEventsAndRead [reTrigger :=> Identity val] $ readEvent e'Handle
     liftIO performGC
     return (t, (bOutput, eOutput))
   return (Map.fromList $ map (second fst) outputs, Map.mapMaybe id $ Map.fromList $ map (second snd) outputs)

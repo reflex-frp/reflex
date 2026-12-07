@@ -6,6 +6,9 @@
 -- new 'Event's that can be triggered from 'IO'.
 module Reflex.TriggerEvent.Class
   ( TriggerEvent (..)
+  , newTriggerEvent
+  , newTriggerEventWithOnComplete
+  , newEventWithLazyTriggerWithOnComplete
   ) where
 
 import Control.Monad.Reader
@@ -20,41 +23,40 @@ import Reflex.Class
 -- | 'TriggerEvent' represents actions that can create 'Event's that can be
 -- triggered by 'IO' actions.
 class Monad m => TriggerEvent t m | m -> t where
-  -- | Create a triggerable 'Event'.  Whenever the resulting function is called,
-  -- the resulting 'Event' will fire at some point in the future.  Note that
-  -- this may not be synchronous.
-  newTriggerEvent :: m (Event t a, a -> IO ())
+  -- | Create an 'Event' and a function that gives it occurrences. The function
+  -- takes the value and an @onComplete@ action. The event occurs at a later
+  -- time, in a frame that the host runs, and @onComplete@ runs after that
+  -- frame.
+  --
+  -- The setup callback gets the same function. Setup and teardown work as in
+  -- 'Reflex.Host.Class.newEventWithTrigger'.
+  newTriggerEventWithSetup :: ((a -> IO () -> IO ()) -> IO (IO ())) -> m (Event t a, a -> IO () -> IO ())
 
-  -- | Like 'newTriggerEvent', but the callback itself takes another callback,
-  -- to be invoked once the requested 'Event' occurrence has finished firing.
-  -- This allows synchronous operation.
-  newTriggerEventWithOnComplete :: m (Event t a, a -> IO () -> IO ()) -- TODO: This and newTriggerEvent should be unified somehow
+-- | Like 'newTriggerEventWithOnComplete', without the @onComplete@ action.
+{-# INLINEABLE newTriggerEvent #-}
+newTriggerEvent :: TriggerEvent t m => m (Event t a, a -> IO ())
+newTriggerEvent = do
+  (e, fire) <- newTriggerEventWithOnComplete
+  return (e, \a -> fire a $ return ())
 
-  -- | Like 'newTriggerEventWithOnComplete', but with setup and teardown.  This
-  -- relatively complex type signature allows any external listeners to be
-  -- subscribed lazily and then removed whenever the returned 'Event' is no
-  -- longer being listened to.  Note that the setup/teardown may happen multiple
-  -- times, and there is no guarantee that the teardown will be executed
-  -- promptly, or even at all, in the case of program termination. The setup
-  -- and teardown must not run a frame.
-  newEventWithLazyTriggerWithOnComplete :: ((a -> IO () -> IO ()) -> IO (IO ())) -> m (Event t a)
+-- | Like 'newTriggerEventWithSetup', without a setup callback.
+{-# INLINEABLE newTriggerEventWithOnComplete #-}
+newTriggerEventWithOnComplete :: TriggerEvent t m => m (Event t a, a -> IO () -> IO ())
+newTriggerEventWithOnComplete = newTriggerEventWithSetup $ \_ -> return $ return ()
+
+-- | Like 'newTriggerEventWithSetup', but returns only the 'Event'.
+{-# INLINEABLE newEventWithLazyTriggerWithOnComplete #-}
+newEventWithLazyTriggerWithOnComplete :: TriggerEvent t m => ((a -> IO () -> IO ()) -> IO (IO ())) -> m (Event t a)
+newEventWithLazyTriggerWithOnComplete = fmap fst . newTriggerEventWithSetup
 
 instance TriggerEvent t m => TriggerEvent t (ReaderT r m) where
-  newTriggerEvent = lift newTriggerEvent
-  newTriggerEventWithOnComplete = lift newTriggerEventWithOnComplete
-  newEventWithLazyTriggerWithOnComplete = lift . newEventWithLazyTriggerWithOnComplete
+  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
 
 instance TriggerEvent t m => TriggerEvent t (StateT s m) where
-  newTriggerEvent = lift newTriggerEvent
-  newTriggerEventWithOnComplete = lift newTriggerEventWithOnComplete
-  newEventWithLazyTriggerWithOnComplete = lift . newEventWithLazyTriggerWithOnComplete
+  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
 
 instance TriggerEvent t m => TriggerEvent t (Strict.StateT s m) where
-  newTriggerEvent = lift newTriggerEvent
-  newTriggerEventWithOnComplete = lift newTriggerEventWithOnComplete
-  newEventWithLazyTriggerWithOnComplete = lift . newEventWithLazyTriggerWithOnComplete
+  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
 
 instance TriggerEvent t m => TriggerEvent t (MaybeT m) where
-  newTriggerEvent = lift newTriggerEvent
-  newTriggerEventWithOnComplete = lift newTriggerEventWithOnComplete
-  newEventWithLazyTriggerWithOnComplete = lift . newEventWithLazyTriggerWithOnComplete
+  newTriggerEventWithSetup = lift . newTriggerEventWithSetup

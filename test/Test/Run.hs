@@ -5,7 +5,6 @@
 module Test.Run where
 
 import Control.Monad
-import Control.Monad.Ref
 import Data.Dependent.Sum
 import Data.Functor.Identity
 import Data.These
@@ -30,11 +29,11 @@ runApp
   -> [Maybe (These bIn eIn)]
   -> IO [[(bOut, Maybe eOut)]]
 runApp app b0 input = runSpiderHost $ do
-  (appInHoldE, pulseHoldTriggerRef) <- newEventWithTriggerRef
-  (appInE, pulseEventTriggerRef) <- newEventWithTriggerRef
+  (appInHoldE, pulseB) <- newEventAndTrigger
+  (appInE, pulseE) <- newEventAndTrigger
   let readPhase out hnd = do
         b <- sample (_appOut_behavior out)
-        frames <- sequence =<< readEvent hnd
+        frames <- readEvent hnd
         return (b, frames)
   let step (out, hnd) acc = (\x -> Right @() (x : acc)) <$> readPhase out hnd
   (_, outAndHandle, _, FireCommand fire) <-
@@ -50,23 +49,13 @@ runApp app b0 input = runSpiderHost $ do
       (\o -> (,) o <$> subscribeEvent (_appOut_event o))
       []
       step
-  mpulseB <- readRef pulseHoldTriggerRef
-  mpulseE <- readRef pulseEventTriggerRef
   let fireCollect triggers = either (const []) reverse <$> fire triggers [] (step outAndHandle)
   forM input $ \case
     Nothing -> fireCollect []
     Just i -> case i of
-      This b' -> case mpulseB of
-        Nothing -> error "tried to fire in-behavior but ref was empty"
-        Just pulseB -> fireCollect [pulseB :=> Identity b']
-      That e' -> case mpulseE of
-        Nothing -> error "tried to fire in-event but ref was empty"
-        Just pulseE -> fireCollect [pulseE :=> Identity e']
-      These b' e' -> case mpulseB of
-        Nothing -> error "tried to fire in-behavior but ref was empty"
-        Just pulseB -> case mpulseE of
-          Nothing -> error "tried to fire in-event but ref was empty"
-          Just pulseE -> fireCollect [pulseB :=> Identity b', pulseE :=> Identity e']
+      This b' -> fireCollect [pulseB :=> Identity b']
+      That e' -> fireCollect [pulseE :=> Identity e']
+      These b' e' -> fireCollect [pulseB :=> Identity b', pulseE :=> Identity e']
 
 runApp'
   :: (t ~ SpiderTimeline Global, m ~ SpiderHost Global)

@@ -17,13 +17,14 @@ module Main where
 import Control.Lens hiding (has)
 import Control.Monad
 import Control.Monad.Fix
-import Control.Monad.IO.Class (MonadIO)
+import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Constraint.Extras
 import Data.Constraint.Extras.TH
 import Data.Constraint.Forall
 import qualified Data.Dependent.Map as DMap
 import Data.Dependent.Sum
 import Data.Functor.Misc
+import Data.IORef
 import Data.List (words)
 import Data.Map (Map)
 import qualified Data.Map as Map
@@ -78,6 +79,10 @@ main = do
   print os7
   os8 <- runApp' testMatchRequestsWithResponses [Just $ TestRequest_Reverse "yoyo"]
   print os8
+  performedRef <- newIORef []
+  _ <- runApp' (testPerformEventOrder performedRef) [Just ()]
+  performed <- reverse <$> readIORef performedRef
+  print performed
   [[Just [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]] <- pure os1 -- The order is reversed here: see the documentation for 'runRequesterT'
   [[Just [9, 7, 5, 3, 1]], [Nothing, Nothing], [Just [10, 8, 6, 4, 2]], [Just [10, 8, 6, 4, 2], Nothing]] <- pure os2
   [[Nothing, Just [2]]] <- pure os3
@@ -86,6 +91,7 @@ main = do
   -- [[Nothing, Nothing]] <- pure os6 -- TODO re-enable this test after issue #233 has been resolved
   (Just [(1, "2")] : _) : _ <- pure $ fmap (fmap Map.toList) <$> os7
   (Just [(1, "oyoy")] : _) : _ <- pure $ fmap (fmap Map.toList) <$> os8
+  [1, 2, 3] <- pure performed
 
   return ()
 
@@ -100,6 +106,16 @@ unwrapApp
 unwrapApp x appIn = do
   ((), e) <- runRequesterT (x appIn) never
   return $ fmap (map unwrapRequest . requesterDataToList) e
+
+-- | The performEvent actions of one frame run in the order they were requested.
+testPerformEventOrder
+  :: (MonadIO (Performable m), PerformEvent t m)
+  => IORef [Int]
+  -> Event t ()
+  -> m (Event t ())
+testPerformEventOrder performedRef pulse = do
+  forM_ [1, 2, 3] $ \i -> performEvent_ $ liftIO (modifyIORef performedRef (i :)) <$ pulse
+  pure never
 
 testOrdering
   :: ( Response m ~ Identity
