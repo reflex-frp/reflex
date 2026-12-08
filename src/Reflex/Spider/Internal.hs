@@ -2286,6 +2286,7 @@ genericMergeCheap getParent getInitialSubscribers updateFunc d = Event $ \sub ->
   let unsubscribeAll = do
         parents <- readIORef $ mergeSubscribedParents subscribed
         mapFor_ parents $ unsubscribe . getParent
+        writeIORef (mergeSubscribedParents subscribed) mapEmpty
         readIORef (mergeSubscribedChangeSubscription subscribed) >>= \case
           MergeChangeSubscribed changeSubscription -> unsubscribe changeSubscription
           _ -> pure ()
