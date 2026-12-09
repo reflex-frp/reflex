@@ -2456,18 +2456,17 @@ runFrame a = SpiderHost $ do
   tracePropagate (Proxy :: Proxy x) "Updating merges done"
   toReconnect <- readIORef toReconnectRef
   clearEventEnv env
-  switchSubscriptionsToKill <- fmap catMaybes . forM toReconnect $ \(SomeSwitchSubscribed subscribed) ->
-    {-# SCC "switchSubscribed" #-}
-    readIORef (switchSubscribedState subscribed) >>= \case
-      SwitchLive behavior readSetRef _ oldSubscription -> do
-        writeIORef readSetRef ReadSetEmpty
-        _ <- subscribeSwitchCurrentParent subscribed behavior readSetRef (eventEnvHoldInits env) subscribeReconnect
-        return $ Just oldSubscription
-      -- Can't happen: unsubscribing finalizes the switch's weak invalidator,
-      -- and nothing unsubscribes a switch between the assignments and here.
-      SwitchParentUnsubscribed -> error "runFrame: an unsubscribed switch was invalidated"
+  let reconnectSwitch unsubscribes (SomeSwitchSubscribed subscribed) =
+        {-# SCC "switchSubscribed" #-}
+        readIORef (switchSubscribedState subscribed) >>= \case
+          SwitchLive behavior readSetRef _ oldSubscription -> do
+            writeIORef readSetRef ReadSetEmpty
+            _ <- subscribeSwitchCurrentParent subscribed behavior readSetRef (eventEnvHoldInits env) subscribeReconnect
+            pure (unsubscribe oldSubscription : unsubscribes)
+          SwitchParentUnsubscribed -> throwIO $ ErrorCall "runFrame: an unsubscribed switch was invalidated"
+  oldCurrentParentUnsubscribes <- foldM reconnectSwitch [] toReconnect
   liftIO $ mapM_ unsubscribe mergeSubscriptionsToKill
-  liftIO $ mapM_ unsubscribe switchSubscriptionsToKill
+  liftIO $ sequence_ oldCurrentParentUnsubscribes
   let unsubscribeInner raised [] = pure raised
       unsubscribeInner raised (SomeResetCoincidence innerSubscription raisedCoincidence : rest) = do
         unsubscribe innerSubscription
