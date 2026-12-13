@@ -452,28 +452,26 @@ traverseIntMapWithKeyWithAdjustRequesterTWith
   -> Event t (p v)
   -> RequesterT t request response m (IntMap v', Event t (p v'))
 traverseIntMapWithKeyWithAdjustRequesterTWith base patchNewElements mergePatchIncremental f dm0 dm' = do
-  rec response <- requesting' $ fmapCheap pack $ promptRequests `mappend` mergePatchIncremental requests -- TODO: Investigate whether we can really get rid of the prompt stuff here
-      let responses :: EventSelectorInt t (IntMap (RequesterData response))
-          responses = fanInt $ fmapCheap unpack response
-          unpack :: Entry response Multi3 -> IntMap (IntMap (RequesterData response))
-          unpack = unEntry
-          pack :: IntMap (IntMap (RequesterData request)) -> Entry request Multi3
-          pack = Entry
-          f' :: IntMap.Key -> (Int, v) -> m (Event t (IntMap (RequesterData request)), v')
-          f' k (n, v) = do
-            (result, myRequests) <- runRequesterT (f k v) $ mapMaybeCheap (IntMap.lookup n) $ selectInt responses k -- TODO: Instead of doing mapMaybeCheap, can we share a fanInt across all instances of a given key, or at least the ones that are adjacent in time?
-            return (fmapCheap (IntMap.singleton n) myRequests, result)
-      ndm' <- numberOccurrencesFrom 1 dm'
-      (children0, children') <- base f' (fmap (0,) dm0) $ fmap (\(n, dm) -> fmap (n,) dm) ndm' -- TODO: Avoid this somehow, probably by adding some sort of per-cohort information passing to Adjustable
-      let result0 = fmap snd children0
-          result' = fforCheap children' $ fmap snd
-          requests0 :: IntMap (Event t (IntMap (RequesterData request)))
-          requests0 = fmap fst children0
-          requests' :: Event t (p (Event t (IntMap (RequesterData request))))
-          requests' = fforCheap children' $ fmap fst
-          promptRequests :: Event t (IntMap (IntMap (RequesterData request)))
-          promptRequests = coincidence $ fmapCheap (mergeInt . patchNewElements) requests' -- TODO: Create a mergeIncrementalPromptly, and use that to eliminate this 'coincidence'
-      requests <- holdIncremental requests0 requests'
+  (result0, result', _) <- mfix $ \ ~(_, _, childRequests) -> do
+    response <- requesting' $ fmapCheap Entry childRequests -- TODO: Investigate whether we can really get rid of the prompt stuff here
+    let responses :: EventSelectorInt t (IntMap (RequesterData response))
+        responses = fanInt $ fmapCheap unpack response
+        unpack :: Entry response Multi3 -> IntMap (IntMap (RequesterData response))
+        unpack = unEntry
+        f' :: IntMap.Key -> (Int, v) -> m (Event t (IntMap (RequesterData request)), v')
+        f' k (n, v) = do
+          (result, myRequests) <- runRequesterT (f k v) $ mapMaybeCheap (IntMap.lookup n) $ selectInt responses k -- TODO: Instead of doing mapMaybeCheap, can we share a fanInt across all instances of a given key, or at least the ones that are adjacent in time?
+          return (fmapCheap (IntMap.singleton n) myRequests, result)
+    ndm' <- numberOccurrencesFrom 1 dm'
+    (children0, children') <- base f' (fmap (0,) dm0) $ fmap (\(n, dm) -> fmap (n,) dm) ndm' -- TODO: Avoid this somehow, probably by adding some sort of per-cohort information passing to Adjustable
+    let requests0 :: IntMap (Event t (IntMap (RequesterData request)))
+        requests0 = fmap fst children0
+        requests' :: Event t (p (Event t (IntMap (RequesterData request))))
+        requests' = fforCheap children' $ fmap fst
+        promptRequests :: Event t (IntMap (IntMap (RequesterData request)))
+        promptRequests = coincidence $ fmapCheap (mergeInt . patchNewElements) requests' -- TODO: Create a mergeIncrementalPromptly, and use that to eliminate this 'coincidence'
+    requests <- holdIncremental requests0 requests'
+    return (fmap snd children0, fforCheap children' $ fmap snd, promptRequests `mappend` mergePatchIncremental requests)
   return (result0, result')
 
 {-# INLINE traverseDMapWithKeyWithAdjustRequesterTWith #-}
@@ -502,28 +500,34 @@ traverseDMapWithKeyWithAdjustRequesterTWith
   -> Event t (p k v)
   -> RequesterT t request response m (DMap k v', Event t (p k v'))
 traverseDMapWithKeyWithAdjustRequesterTWith base mapPatch weakenPatchWith patchNewElements mergePatchIncremental f dm0 dm' = do
-  rec response <- requesting' $ fmapCheap pack $ promptRequests `mappend` mergePatchIncremental requests -- TODO: Investigate whether we can really get rid of the prompt stuff here
-      let responses :: EventSelector t (Const2 (Some k) (IntMap (RequesterData response)))
-          responses = fanMap $ fmapCheap unpack response
-          unpack :: Entry response (Multi2 k) -> Map (Some k) (IntMap (RequesterData response))
-          unpack = _multi2Contents_values . unEntry
-          pack :: Map (Some k) (IntMap (RequesterData request)) -> Entry request (Multi2 k)
-          pack m = Entry $ Multi2Contents {_multi2Contents_values = m, _multi2Contents_dict = Dict}
-          f' :: forall a. k a -> Compose ((,) Int) v a -> m (Compose ((,) (Event t (IntMap (RequesterData request)))) v' a)
-          f' k (Compose (n, v)) = do
-            (result, myRequests) <- runRequesterT (f k v) $ mapMaybeCheap (IntMap.lookup n) $ select responses (Const2 (Some k))
-            return $ Compose (fmapCheap (IntMap.singleton n) myRequests, result)
-      ndm' <- numberOccurrencesFrom 1 dm'
-      (children0, children') <- base f' (DMap.map (\v -> Compose (0, v)) dm0) $ fmap (\(n, dm) -> mapPatch (\v -> Compose (n, v)) dm) ndm'
-      let result0 = DMap.map (snd . getCompose) children0
-          result' = fforCheap children' $ mapPatch $ snd . getCompose
-          requests0 :: Map (Some k) (Event t (IntMap (RequesterData request)))
-          requests0 = weakenDMapWith (fst . getCompose) children0
-          requests' :: Event t (p' (Some k) (Event t (IntMap (RequesterData request))))
-          requests' = fforCheap children' $ weakenPatchWith $ fst . getCompose
-          promptRequests :: Event t (Map (Some k) (IntMap (RequesterData request)))
-          promptRequests = coincidence $ fmapCheap (mergeMap . patchNewElements) requests' -- TODO: Create a mergeIncrementalPromptly, and use that to eliminate this 'coincidence'
-      requests <- holdIncremental requests0 requests'
+  -- An mfix over only the requests, not a rec, as in
+  -- 'traverseIntMapWithKeyWithAdjustRequesterTWith'.
+  (result0, result', _) <- mfix $ \ ~(_, _, childRequests) -> do
+    let pack :: Map (Some k) (IntMap (RequesterData request)) -> Entry request (Multi2 k)
+        pack m = Entry $ Multi2Contents {_multi2Contents_values = m, _multi2Contents_dict = Dict}
+    response <- requesting' $ fmapCheap pack childRequests -- TODO: Investigate whether we can really get rid of the prompt stuff here
+    let responses :: EventSelector t (Const2 (Some k) (IntMap (RequesterData response)))
+        responses = fanMap $ fmapCheap unpack response
+        unpack :: Entry response (Multi2 k) -> Map (Some k) (IntMap (RequesterData response))
+        unpack = _multi2Contents_values . unEntry
+        f' :: forall a. k a -> Compose ((,) Int) v a -> m (Compose ((,) (Event t (IntMap (RequesterData request)))) v' a)
+        f' k (Compose (n, v)) = do
+          (result, myRequests) <- runRequesterT (f k v) $ mapMaybeCheap (IntMap.lookup n) $ select responses (Const2 (Some k))
+          return $ Compose (fmapCheap (IntMap.singleton n) myRequests, result)
+    ndm' <- numberOccurrencesFrom 1 dm'
+    (children0, children') <- base f' (DMap.map (\v -> Compose (0, v)) dm0) $ fmap (\(n, dm) -> mapPatch (\v -> Compose (n, v)) dm) ndm'
+    let requests0 :: Map (Some k) (Event t (IntMap (RequesterData request)))
+        requests0 = weakenDMapWith (fst . getCompose) children0
+        requests' :: Event t (p' (Some k) (Event t (IntMap (RequesterData request))))
+        requests' = fforCheap children' $ weakenPatchWith $ fst . getCompose
+        promptRequests :: Event t (Map (Some k) (IntMap (RequesterData request)))
+        promptRequests = coincidence $ fmapCheap (mergeMap . patchNewElements) requests' -- TODO: Create a mergeIncrementalPromptly, and use that to eliminate this 'coincidence'
+    requests <- holdIncremental requests0 requests'
+    return
+      ( DMap.map (snd . getCompose) children0
+      , fforCheap children' $ mapPatch $ snd . getCompose
+      , promptRequests `mappend` mergePatchIncremental requests
+      )
   return (result0, result')
 
 data Decoder rawResponse response

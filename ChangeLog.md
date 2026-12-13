@@ -17,7 +17,7 @@ The goal of this release is to bring hosts closer to Reflex's denotational model
 ### Deprecations
 
 * The `PostBuild` class is deprecated. Use `now` of `MonadHold` instead ([#547](https://github.com/reflex-frp/reflex/pull/547)).
-* The legacy `NotReady` class is deprecated and removed as a constraint from library functions. It is an artifact from early reflex development and no longer has a purpose.
+* The legacy `NotReady` class is deprecated and removed as a constraint from library functions. It is an artifact from early Reflex development and no longer has a purpose.
 
 ### Fixes
 
@@ -26,6 +26,7 @@ The goal of this release is to bring hosts closer to Reflex's denotational model
 * `hostPerformEventT`: `performEvent` used to do nothing for occurrences at the instant `hostPerformEventT` runs its argument, like the occurrence of `now`. These actions now run, and their results occur at the next instant ([#547](https://github.com/reflex-frp/reflex/pull/547)).
 * Spider's `subscribeEvent` used to miss an occurrence at the instant it subscribes, like the occurrence of `now` ([#547](https://github.com/reflex-frp/reflex/pull/547)).
 * `DynamicWriterT`'s traversals with moves, like `traverseDMapWithKeyWithAdjustWithMove` and `mapMapWithAdjustWithMove`, lost changes of the children's written values in frames where the patch didn't insert, delete or move a key.
+* Fix a space leak in `RequesterT`'s and `PerformEventT`'s `traverseIntMapWithKeyWithAdjust` and `traverseDMapWithKeyWithAdjust`.
 
 ### Improvements
 
