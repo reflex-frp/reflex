@@ -10,6 +10,7 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE InstanceSigs #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE PolyKinds #-}
 {-# LANGUAGE RankNTypes #-}
@@ -19,6 +20,7 @@
 {-# LANGUAGE TupleSections #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE UnboxedTuples #-}
 {-# LANGUAGE UndecidableInstances #-}
 {-# OPTIONS_GHC -Wunused-binds #-}
 
@@ -59,7 +61,10 @@ import Data.These
 import Data.Traversable
 import Data.Type.Equality ((:~:) (Refl))
 import GHC.Exts hiding (build, toList)
+import GHC.IO (IO (..))
 import GHC.IORef (IORef (..))
+import GHC.STRef (STRef (..))
+import GHC.Weak (Weak (..))
 
 import Control.Monad.ReaderIO
 #if MIN_VERSION_base(4,13,0)
@@ -100,13 +105,13 @@ import Data.List (isPrefixOf)
 
 import Data.Patch
 import qualified Data.Patch.DMapWithMove as PatchDMapWithMove
-import Data.Profunctor.Unsafe ((#.), (.#))
+import Data.Profunctor.Unsafe (( #. ), (.#))
 import Data.Reflection
 import Data.Some (Some (Some))
 import Data.Type.Coercion
 import Prelude hiding (filter)
 
-import Data.WeakBag (WeakBag)
+import Data.WeakBag (WeakBag (..))
 import qualified Data.WeakBag as WeakBag
 import qualified Reflex.Class
 import qualified Reflex.Class as R
@@ -118,7 +123,9 @@ import System.IO (stderr)
 import Data.List (isPrefixOf)
 #endif
 
+import Reflex.Spider.DebugFlags
 import Reflex.Spider.Height
+import Reflex.Spider.LinkCutTree
 
 -- TODO stdout might not be the best channel for debug output
 debugStrLn :: String -> IO ()
@@ -148,7 +155,6 @@ printCallSite _ = pure ()
 
 #ifdef DEBUG
 #define DEBUG_NODEIDS
-#define DEBUG_FRAME
 #endif
 
 debugEnabled :: Bool
@@ -156,13 +162,6 @@ debugEnabled :: Bool
 debugEnabled = True
 #else
 debugEnabled = False
-#endif
-
-debugFrame :: Bool
-#ifdef DEBUG_FRAME
-debugFrame = True
-#else
-debugFrame = False
 #endif
 
 debugPropagate :: Bool
@@ -192,17 +191,14 @@ debugInvalidate = False
 class HasNodeId a where
   getNodeId :: a -> NodeId
 
-instance HasNodeId (CacheSubscribed x a) where
-  getNodeId = _cacheSubscribed_nodeId
+instance HasNodeId (CachedSubscribed x subscribers a) where
+  getNodeId = _cachedSubscribed_nodeId
 
 instance HasNodeId (Hold x p) where
   getNodeId = holdNodeId
 
 instance HasNodeId (SwitchSubscribed x a) where
   getNodeId = switchSubscribedNodeId
-
-instance HasNodeId (FanSubscribed x map v) where
-  getNodeId = fanSubscribedNodeId
 
 instance HasNodeId (CoincidenceSubscribed x a) where
   getNodeId = coincidenceSubscribedNodeId
@@ -290,7 +286,12 @@ data EventSubscription x = EventSubscription
   }
 
 unsubscribe :: EventSubscription x -> IO ()
-unsubscribe (EventSubscription u _ _) = u
+unsubscribe (EventSubscription u _ node) = do
+  when debugFrame $
+    readIORef (eventNodeHeightRef node) >>= \case
+      DeadHeight -> error "unsubscribe from a node that has died"
+      _ -> pure ()
+  u
 
 --------------------------------------------------------------------------------
 -- Event
@@ -298,10 +299,13 @@ unsubscribe (EventSubscription u _ _) = u
 
 newtype Event x a = Event {subscribeAndRead :: Subscriber x a -> EventM x (SubscribeResult x a)}
 
-data SubscribeResult x a = SubscribeResult
-  { subscribeSubscription :: EventSubscription x
-  , subscribeOccurrence :: Maybe a
-  }
+data SubscribeResult x a
+  = SubscribeResult
+      { subscribeSubscription :: EventSubscription x
+      , subscribeOccurrence :: Maybe a
+      }
+  | -- | No more occurrences.
+    EventDead
 
 -- Rewrite rules for cached events
 --
@@ -358,7 +362,7 @@ pushCheap = pushCheapImpl
 {-# INLINE pushCheapImpl #-}
 pushCheapImpl :: forall (x :: Type) a b. HasSpiderTimeline x => (a -> EventM x (Maybe b)) -> Event x a -> Event x b
 pushCheapImpl !f e = Event $ \sub -> do
-  SubscribeResult subscription occ <-
+  subscribeResult <-
     subscribeAndRead e
       $ debugSubscriber "push"
       $ sub
@@ -366,31 +370,34 @@ pushCheapImpl !f e = Event $ \sub -> do
             mb <- f a
             mapM_ (subscriberPropagate sub) mb
         }
-  SubscribeResult subscription <$> maybe (return Nothing) f occ
+  case subscribeResult of
+    SubscribeResult subscription occ -> SubscribeResult subscription <$> maybe (return Nothing) f occ
+    EventDead -> pure EventDead
 
 -- | A subscriber that never triggers other 'Event's
 {-# INLINE terminalSubscriber #-}
-terminalSubscriber :: (a -> EventM x ()) -> Subscriber x a
-terminalSubscriber p =
+terminalSubscriber :: IO () -> (a -> EventM x ()) -> Subscriber x a
+terminalSubscriber onParentDeath p =
   Subscriber
     { subscriberPropagate = p
-    , subscriberInvalidateHeight = \_ -> pure ()
-    , subscriberRecalculateHeight = \_ -> pure ()
+    , subscriberParentHeightChanged = \change _ -> case change of
+        ParentDied -> onParentDeath
+        _ -> pure ()
     }
 
 {-# INLINE ownHeightSubscriber #-}
-ownHeightSubscriber :: IORef Height -> (Height -> IO ()) -> (Height -> IO ()) -> (a -> EventM x ()) -> Subscriber x a
-ownHeightSubscriber heightRef invalidateSubscribers recalculateSubscribers propagateOccurrence =
-  Subscriber
-    { subscriberPropagate = propagateOccurrence
-    , subscriberInvalidateHeight = \_ -> invalidateOwnHeight heightRef invalidateSubscribers
-    , subscriberRecalculateHeight = recalculateOwnHeight heightRef recalculateSubscribers . pure
+ownHeightSubscriber :: IORef Height -> Subscriber x a -> IO () -> Subscriber x a
+ownHeightSubscriber heightRef sub onParentDeath =
+  sub
+    { subscriberParentHeightChanged = \change height -> case change of
+        ParentHeightInvalidated -> invalidateOwnHeight heightRef (subscriberInvalidateHeight sub)
+        ParentHeightRecalculated -> recalculateOwnHeight heightRef (subscriberRecalculateHeight sub) (pure height)
+        ParentDied -> onParentDeath
     }
 
 data HeadESubscribed x a = HeadESubscribed
   { headESubscribedSubscribers :: {-# UNPACK #-} !(WeakBag (Subscriber x a))
   , headESubscribedParent :: !(EventSubscription x)
-  , headESubscribedOccurrence :: {-# UNPACK #-} !(IORef (Maybe a))
   , headESubscribedNode :: {-# NOUNPACK #-} !(EventNode x)
   }
 
@@ -398,61 +405,68 @@ data HeadESubscribed x a = HeadESubscribed
 data HeadEState x a
   = HeadEStateInitial (Event x a)
   | HeadEStateSubscribed !(HeadESubscribed x a)
-  | HeadEStateOccurred {-# UNPACK #-} !(IORef (Maybe a))
+  | HeadEStateOccurred {-# UNPACK #-} !(IORef (Maybe a)) !(SubscribersAfterOccurrence x a) {-# NOUNPACK #-} !(EventNode x)
+  | HeadEStateDead
 
 -- | Specialized implementation of 'Reflex.Class.slowHeadE'.
 {-# NOINLINE [1] headE #-}
 headE :: forall x m a. (HasSpiderTimeline x, Defer (SomeMergeInit x) m) => Event x a -> m (Event x a)
 headE originalE = do
   stateRef <- liftIO $ newIORef (HeadEStateInitial originalE :: HeadEState x a)
-  let unsubscribeAfterOccurrence occRef =
-        liftIO (readIORef stateRef) >>= \case
-          HeadEStateSubscribed subscribed -> liftIO $ do
-            writeIORef stateRef $ HeadEStateOccurred occRef
-            unsubscribe $ headESubscribedParent subscribed
-            deferRecalculateHeight @x $ SomeRecalculateHeight $ do
-              let heightRef = eventNodeHeightRef $ headESubscribedNode subscribed
-                  subscribers = headESubscribedSubscribers subscribed
-              invalidateOwnHeight heightRef $ invalidateBagHeight subscribers
-              recalculateOwnHeight heightRef (recalculateBagHeight subscribers) (pure zeroHeight)
-          _ -> pure ()
-      subscribeUntilHead :: EventM x (HeadEState x a)
+  let subscribeUntilHead :: EventM x (HeadEState x a)
       subscribeUntilHead =
         liftIO (readIORef stateRef) >>= \case
           HeadEStateInitial parentEvent -> do
             subscribers <- liftIO WeakBag.empty
-            occRef <- liftIO $ newIORef Nothing
-            node <-
-              mkEventNode
-                zeroHeight
-                ( readIORef stateRef >>= \case
-                    HeadEStateSubscribed subscribed -> pure [_eventSubscription_node $ headESubscribedParent subscribed]
-                    _ -> pure []
-                )
-                (whoCreatedIORef stateRef)
+            node <- newEventNode (error "headE: height not yet known") (HeadENode stateRef) (whoCreatedIORef stateRef)
             let heightRef = eventNodeHeightRef node
-            SubscribeResult parentSubscription occ <- subscribeAndRead parentEvent $
-              ownHeightSubscriber heightRef (invalidateBagHeight subscribers) (recalculateBagHeight subscribers) $ \a -> do
-                setOccurrence "headE" occRef a
-                -- Propagating before unsubscribing can help avoid
-                -- teardown-then-revive when downstream would re-subscribe:
-                propagate a subscribers
-                unsubscribeAfterOccurrence occRef
-            liftIO $ writeIORef heightRef =<< eventSubscriptionHeight parentSubscription
-            let !subscribed =
-                  HeadESubscribed
-                    { headESubscribedSubscribers = subscribers
-                    , headESubscribedParent = parentSubscription
-                    , headESubscribedOccurrence = occRef
-                    , headESubscribedNode = node
-                    }
-            liftIO $ writeIORef stateRef $ HeadEStateSubscribed subscribed
-            case occ of
-              Just a -> do
-                setOccurrence "headE" occRef a
-                unsubscribeAfterOccurrence occRef
-                pure $ HeadEStateOccurred occRef
-              Nothing -> pure $ HeadEStateSubscribed subscribed
+                allSubscribers = bagSubscriber subscribers
+                occurredState a = do
+                  occurred <- occurrenceUntilCleared a
+                  subscribersAfterOccurrence <- liftIO $ newIORef []
+                  pure $ HeadEStateOccurred occurred subscribersAfterOccurrence node
+                unsubscribeAndDeferDeath parentSubscription = do
+                  unsubscribe parentSubscription
+                  modifyIORef' (eventEnvNodesToMarkDeadAtEndOfFrame $ spiderEventEnv @x) . (:) $ do
+                    HeadEStateOccurred _ subscribersAfterOccurrence _ <- readIORef stateRef
+                    changeHeightToDeadAfterOccurrence node (subscriberParentDied allSubscribers) subscribersAfterOccurrence
+                    writeIORef stateRef HeadEStateDead
+                propagateFirstOccurrence a =
+                  liftIO (readIORef stateRef) >>= \case
+                    HeadEStateSubscribed subscribed -> do
+                      liftIO . writeIORef stateRef =<< occurredState a
+                      -- Propagating before unsubscribing can help avoid
+                      -- teardown-then-revive when downstream would re-subscribe:
+                      subscriberPropagate allSubscribers a
+                      liftIO $ unsubscribeAndDeferDeath $ headESubscribedParent subscribed
+                    HeadEStateOccurred {} | debugFrame -> error "headE: two occurrences in one frame"
+                    _ -> pure ()
+            subscribeResult <-
+              subscribeAndRead parentEvent $
+                ( ownHeightSubscriber heightRef allSubscribers $ do
+                    writeIORef stateRef HeadEStateDead
+                    changeHeightToDead node (subscriberParentDied allSubscribers)
+                )
+                  { subscriberPropagate = propagateFirstOccurrence
+                  }
+            newState <- case subscribeResult of
+              SubscribeResult parentSubscription occ -> do
+                liftIO $ writeIORef heightRef =<< eventSubscriptionHeight parentSubscription
+                case occ of
+                  Nothing ->
+                    pure
+                      $ HeadEStateSubscribed
+                      $ HeadESubscribed
+                        { headESubscribedSubscribers = subscribers
+                        , headESubscribedParent = parentSubscription
+                        , headESubscribedNode = node
+                        }
+                  Just a -> do
+                    liftIO $ unsubscribeAndDeferDeath parentSubscription
+                    occurredState a
+              EventDead -> pure HeadEStateDead
+            liftIO $ writeIORef stateRef newState
+            pure newState
           alreadySubscribed -> pure alreadySubscribed
   defer $ SomeMergeInit $ void subscribeUntilHead
   pure $ Event $ \sub -> do
@@ -465,7 +479,6 @@ headE originalE = do
       HeadEStateInitial _ -> error "headE in impossible HeadEStateInitial state"
       HeadEStateSubscribed subscribed -> liftIO $ do
         ticket <- WeakBag.insert sub $ headESubscribedSubscribers subscribed
-        occ <- readIORef $ headESubscribedOccurrence subscribed
         pure $
           SubscribeResult
             ( EventSubscription
@@ -476,36 +489,87 @@ headE originalE = do
                 , _eventSubscription_node = headESubscribedNode subscribed
                 }
             )
-            occ
-      HeadEStateOccurred occRef -> do
-        occ <- liftIO $ readIORef occRef
-        pure $ SubscribeResult eventSubscriptionNever occ
+            Nothing
+      HeadEStateOccurred occurred subscribersAfterOccurrence node -> liftIO $ subscribeUntilCleared occurred subscribersAfterOccurrence node sub
+      HeadEStateDead -> pure EventDead
 
--- | Where a 'cacheEvent' or a fan keeps its record. A subscription that finds
--- 'SubscribingToParent' has come back to the event through a cycle of events,
--- so it throws 'EventLoopException'.
 data SubscribedRecord r
   = NotSubscribed
   | SubscribingToParent
   | Subscribed {-# UNPACK #-} !(Weak r)
+  | EventHasDied
 
-data CacheSubscribed x a
-  = CacheSubscribed
-  { _cacheSubscribed_subscribers :: {-# UNPACK #-} !(WeakBag (Subscriber x a))
-  , _cacheSubscribed_parent :: {-# UNPACK #-} !(EventSubscription x)
-  , _cacheSubscribed_occurrence :: {-# UNPACK #-} !(IORef (Maybe a))
-  , _cacheSubscribed_nodeId :: {-# UNPACK #-} !NodeId
+-- | The record of a 'cacheEvent' or fan while it has subscribers. The
+-- subscribers' type parameter is the content of an 'IORef', since GHC can't
+-- unpack a field whose type is a type variable.
+data CachedSubscribed x subscribers a = CachedSubscribed
+  { _cachedSubscribed_subscribers :: {-# UNPACK #-} !(IORef subscribers)
+  , _cachedSubscribed_nextSubscriberId :: {-# UNPACK #-} !(IORef Int)
+  , _cachedSubscribed_parent :: {-# UNPACK #-} !(EventSubscription x)
+  , _cachedSubscribed_occurrence :: {-# UNPACK #-} !(IORef (Maybe a))
+  , _cachedSubscribed_nodeId :: {-# UNPACK #-} !NodeId
   }
+
+-- TODO: more can be shared, look at usage sites of this function
+occurrenceUntilCleared :: HasSpiderTimeline x => a -> EventM x (IORef (Maybe a))
+occurrenceUntilCleared a = do
+  occurred <- liftIO $ newIORef $ Just a
+  scheduleClear occurred
+  pure occurred
+
+-- | 'now' and a fired 'headE' die at the end of the frame. We can optimize a
+-- little by using a strongly referenced list of subscribers instead of a
+-- 'WeakBag'.
+type SubscribersAfterOccurrence x a = IORef [IORef (Maybe (Subscriber x a))]
+
+{-# INLINE subscribeUntilCleared #-}
+subscribeUntilCleared :: IORef (Maybe a) -> SubscribersAfterOccurrence x a -> EventNode x -> Subscriber x a -> IO (SubscribeResult x a)
+subscribeUntilCleared occurred subscribersAfterOccurrence node sub =
+  readIORef occurred >>= \case
+    Nothing -> pure EventDead
+    occ -> do
+      entry <- newIORef $ Just sub
+      modifyIORef' subscribersAfterOccurrence (entry :)
+      let unsubscribeEntry = writeIORef entry Nothing
+      pure $ SubscribeResult (EventSubscription unsubscribeEntry (toAny entry) node) occ
+
+{-# INLINE changeHeightToDeadAfterOccurrence #-}
+changeHeightToDeadAfterOccurrence
+  :: HasSpiderTimeline x
+  => EventNode x
+  -> (Height -> IO ())
+  -> SubscribersAfterOccurrence x a
+  -> IO ()
+changeHeightToDeadAfterOccurrence node notifyParentDied subscribersAfterOccurrence = do
+  entries <- readIORef subscribersAfterOccurrence
+  writeIORef subscribersAfterOccurrence []
+  changeHeightToDead node $ \heightBeforeDeath -> do
+    notifyParentDied heightBeforeDeath
+    for_ entries $ readIORef >=> traverse_ (`subscriberParentDied` heightBeforeDeath)
 
 nowSpiderEventM :: HasSpiderTimeline x => EventM x (R.Event (SpiderTimeline x) ())
 nowSpiderEventM = SpiderEvent <$> now
 
-now :: Defer (Some Clear) m => m (Event x ())
+now :: forall (x :: Type). HasSpiderTimeline x => EventM x (Event x ())
 now = do
-  nowOrNot <- liftIO $ newIORef $ Just ()
-  scheduleClear nowOrNot
-  return . Event $ \_ -> do
-    SubscribeResult eventSubscriptionNever <$> (liftIO . readIORef $ nowOrNot)
+  nowRef <- asksEventEnv @x eventEnvNow
+  liftIO (readIORef nowRef) >>= \case
+    Nothing -> do
+      nowE <- makeNow
+      liftIO $ writeIORef nowRef (Just nowE)
+      pure nowE
+    Just nowE -> pure nowE
+
+makeNow :: forall (x :: Type). HasSpiderTimeline x => EventM x (Event x ())
+makeNow = do
+  occurred <- occurrenceUntilCleared ()
+  node <- newEventNode zeroHeight NowNode (return ["now"])
+  subscribersAfterOccurrence <- liftIO $ newIORef []
+  liftIO
+    $ modifyIORef' (eventEnvNodesToMarkDeadAtEndOfFrame $ spiderEventEnv @x)
+    $ (:)
+    $ changeHeightToDeadAfterOccurrence node (\_ -> pure ()) subscribersAfterOccurrence
+  return . Event $ liftIO . subscribeUntilCleared occurred subscribersAfterOccurrence node
 
 -- | Construct an 'Event' whose value is guaranteed not to be recomputed
 -- repeatedly
@@ -523,112 +587,125 @@ cacheEventImpl :: forall x a. HasSpiderTimeline x => Event x a -> Event x a
 cacheEventImpl e =
   withStackOneLine $ \callSite -> Event $
     unsafePerformIO $ do
-      recordRef :: IORef (SubscribedRecord (CacheSubscribed x a))
-        <- newIORef NotSubscribed
+      recordRef :: IORef (SubscribedRecord (CachedSubscribed x (IntMap (Weak (Subscriber x a))) a)) <- newIORef NotSubscribed
       pure $ \sub ->
         {-# SCC "cacheEvent" #-}
         do
           liftIO $ printCallSite callSite
-          subscribeCached recordRef "CacheSubscribed" (build recordRef) $ \subscribed -> do
-            -- 'lazy' stops GHC <= 9.0 from reboxing subscribed, so that
-            -- '_eventSubscription_retained' keeps the key of the weak pointer in
-            -- 'recordRef' alive:
-            let fields = lazy subscribed
-            ticket <- liftIO $ WeakBag.insert sub $ _cacheSubscribed_subscribers fields
-            occ <- liftIO $ readIORef $ _cacheSubscribed_occurrence fields
-            let parentSub = _cacheSubscribed_parent fields
-                -- Prevent reboxing of the unpacked _cacheSubscribed_parent on every
-                -- subscribe.
-                unsubscribeParent = _eventSubscription_unsubscribe parentSub
-                es =
-                  EventSubscription
-                    { _eventSubscription_unsubscribe = do
-                        WeakBag.remove ticket
-                        isEmpty <- WeakBag.isEmpty $ _cacheSubscribed_subscribers fields
-                        when isEmpty $ do
-                          writeIORef recordRef NotSubscribed
-                          unsubscribeParent
-                        touch ticket
-                    , _eventSubscription_retained = toAny subscribed
-                    , _eventSubscription_node = _eventSubscription_node parentSub
-                    }
-            pure $ SubscribeResult es occ
-  where
-    build recordRef = do
-      nodeId <- liftIO newNodeId
-      subscribers <- liftIO WeakBag.empty
-      occRef <- liftIO $ newIORef Nothing -- This should never be read prior to being set below
-      let checkNotReleased = checkRecordNotReleased "cacheEvent" recordRef ((== occRef) . _cacheSubscribed_occurrence)
-      SubscribeResult parentSub occ <-
-        subscribeAndRead e
-          $ debugSubscriber ("cacheEvent" <> showNodeId' nodeId)
-          $ Subscriber
-            { subscriberPropagate = \a -> do
-                liftIO checkNotReleased
-                setOccurrence "cacheEvent" occRef a
-                propagate a subscribers
-            , subscriberInvalidateHeight = \old -> do
-                checkNotReleased
-                invalidateBagHeight subscribers old
-            , subscriberRecalculateHeight = \new -> do
-                checkNotReleased
-                recalculateBagHeight subscribers new
-            }
-      for_ occ $ setOccurrence "cacheEvent" occRef
-      pure $!
-        CacheSubscribed
-          { _cacheSubscribed_subscribers = subscribers
-          , _cacheSubscribed_parent = parentSub
-          , _cacheSubscribed_occurrence = occRef
-          , _cacheSubscribed_nodeId = nodeId
-          }
+          subscribeCached "cacheEvent" recordRef e IntMap.empty (\nextId children -> bagSubscriber $ WeakBag nextId children) $ \subscribed -> liftIO $ do
+            let fields = lazy subscribed -- see 'cachedSubscription' for 'lazy' reason
+                subscribers = WeakBag (_cachedSubscribed_nextSubscriberId fields) (_cachedSubscribed_subscribers fields)
+            ticket <- WeakBag.insert sub subscribers
+            occ <- readIORef $ _cachedSubscribed_occurrence fields
+            let removeSubscriber = do
+                  WeakBag.remove ticket
+                  touch ticket
+            pure $ SubscribeResult (cachedSubscription "cacheEvent" recordRef subscribed removeSubscriber (WeakBag.isEmpty subscribers)) occ
 
 {-# INLINE subscribeCached #-}
 subscribeCached
-  :: IORef (SubscribedRecord r)
-  -> String
-  -> EventM x r
-  -> (r -> EventM x (SubscribeResult x b))
+  :: HasSpiderTimeline x
+  => String
+  -> IORef (SubscribedRecord (CachedSubscribed x subscribers a))
+  -> Event x a
+  -> subscribers
+  -> (IORef Int -> IORef subscribers -> Subscriber x a)
+  -> (CachedSubscribed x subscribers a -> EventM x (SubscribeResult x b))
   -> EventM x (SubscribeResult x b)
-subscribeCached recordRef debugNote build addSubscriber =
+subscribeCached debugNote recordRef parent emptySubscribers subscribersSubscriber addSubscriber =
   liftIO (readIORef recordRef) >>= \case
+    EventHasDied -> pure EventDead
     NotSubscribed -> buildRecord
     SubscribingToParent -> liftIO throwSubscriptionLoopException
     Subscribed weakRecord -> liftIO (deRefWeak weakRecord) >>= maybe buildRecord addSubscriber
   where
     buildRecord = do
       liftIO $ writeIORef recordRef SubscribingToParent
-      subscribed <- build
-      liftIO $ writeIORef recordRef . Subscribed =<< mkWeakPtrWithDebug subscribed debugNote
-      addSubscriber subscribed
+      nodeId <- liftIO newNodeId
+      nextSubscriberIdRef <- liftIO $ newIORef 0
+      subscribersRef <- liftIO $ newIORef emptySubscribers
+      occRef <- liftIO $ newIORef Nothing
+      subscribeResult <-
+        subscribeAndRead parent
+          $ debugSubscriber (debugNote <> showNodeId' nodeId)
+          $ parentSubscriber occRef (subscribersSubscriber nextSubscriberIdRef subscribersRef)
+      case subscribeResult of
+        SubscribeResult parentSub occ -> do
+          for_ occ $ setOccurrence debugNote occRef
+          let !subscribed =
+                CachedSubscribed
+                  { _cachedSubscribed_subscribers = subscribersRef
+                  , _cachedSubscribed_nextSubscriberId = nextSubscriberIdRef
+                  , _cachedSubscribed_parent = parentSub
+                  , _cachedSubscribed_occurrence = occRef
+                  , _cachedSubscribed_nodeId = nodeId
+                  }
+          liftIO $ writeIORef recordRef . Subscribed =<< mkWeakPtrWithDebug subscribed debugNote
+          addSubscriber subscribed
+        EventDead -> EventDead <$ liftIO (writeIORef recordRef EventHasDied)
+    parentSubscriber occRef sub =
+      Subscriber
+        { subscriberPropagate = \a -> do
+            liftIO checkNotReleased
+            setOccurrence debugNote occRef a
+            subscriberPropagate sub a
+        , subscriberParentHeightChanged = \change height -> do
+            checkNotReleased
+            case change of
+              ParentDied -> writeIORef recordRef EventHasDied
+              _ -> pure ()
+            subscriberParentHeightChanged sub change height
+        }
+      where
+        checkNotReleased =
+          when debugFrame $ do
+            released <-
+              readIORef recordRef >>= \case
+                Subscribed weakCurrent -> maybe False ((/= occRef) . _cachedSubscribed_occurrence) <$> deRefWeak weakCurrent
+                EventHasDied -> pure False
+                _ -> pure True
+            when released $ error $ debugNote <> ": a node notifies the subscriber of a released record"
 
--- | DEBUG_FRAME: fail if a parent notifies a released 'cacheEvent' or fan
--- record. A finalized weak pointer passes, since we can't tell which it was.
-{-# INLINE checkRecordNotReleased #-}
-checkRecordNotReleased :: String -> IORef (SubscribedRecord r) -> (r -> Bool) -> IO ()
-checkRecordNotReleased debugNote recordRef isThisRecord =
-  when debugFrame $ do
-    released <-
-      readIORef recordRef >>= \case
-        Subscribed weakCurrent -> maybe False (not . isThisRecord) <$> deRefWeak weakCurrent
-        _ -> pure True
-    when released $ error $ debugNote <> ": a node notifies the subscriber of a released record"
+{-# INLINE cachedSubscription #-}
+cachedSubscription
+  :: String
+  -> IORef (SubscribedRecord (CachedSubscribed x subscribers a))
+  -> CachedSubscribed x subscribers a
+  -> IO ()
+  -> IO Bool
+  -> EventSubscription x
+cachedSubscription debugNote recordRef subscribed removeSubscriber hasNoSubscribers =
+  EventSubscription
+    { _eventSubscription_unsubscribe = do
+        when debugFrame $ do
+          holdsThisRecord <-
+            readIORef recordRef >>= \case
+              Subscribed weakCurrent -> maybe True ((== occRef) . _cachedSubscribed_occurrence) <$> deRefWeak weakCurrent
+              _ -> pure False
+          unless holdsThisRecord $ error $ debugNote <> ": the state does not hold the record of an unsubscribing subscriber"
+        removeSubscriber
+        noSubscribers <- hasNoSubscribers
+        when noSubscribers $ do
+          writeIORef recordRef NotSubscribed
+          unsubscribeParent
+    , _eventSubscription_retained = toAny subscribed
+    , _eventSubscription_node = _eventSubscription_node parentSub
+    }
+  where
+    -- 'lazy' stops GHC <= 9.0 from reboxing subscribed, so that
+    -- '_eventSubscription_retained' keeps the key of the weak pointer in
+    -- 'recordRef' alive.
+    fields = lazy subscribed
+    occRef = _cachedSubscribed_occurrence fields
+    parentSub = _cachedSubscribed_parent fields
+    -- Prevents reboxing of the unpacked parent subscription on every subscribe.
+    unsubscribeParent = _eventSubscription_unsubscribe parentSub
 
 eventRoot :: (GCompare k, HasSpiderTimeline x) => k a -> Root x k -> Event x a
 eventRoot !k !r = Event $ liftIO . subscribeAndReadRoot k r
 
-{-# NOINLINE neverNode #-}
-neverNode :: EventNode x
-neverNode = unsafePerformIO $ mkEventNode zeroHeight (pure []) (pure ["never"])
-
-eventSubscriptionNever :: EventSubscription x
-eventSubscriptionNever = EventSubscription (pure ()) (toAny ()) neverNode
-
-subscribeAndReadNever :: EventM x (SubscribeResult x a)
-subscribeAndReadNever = pure $ SubscribeResult eventSubscriptionNever Nothing
-
 eventNever :: Event x a
-eventNever = Event $ const subscribeAndReadNever
+eventNever = Event $ const $ pure EventDead
 
 #if !MIN_VERSION_base(4,13,0)
 -- | 'GHC.IORef.atomicModifyIORef'_', which base < 4.13 does not have.
@@ -639,74 +716,45 @@ atomicModifyIORef'_ ref f = atomicModifyIORef' ref $ \old -> let !new = f old in
 {-# INLINE eventFan #-}
 eventFan :: forall x map v a. (HasSpiderTimeline x, IsMap map) => MapKey map a -> Event x (map v) -> Fan x map v -> Event x (v a)
 eventFan !k p (Fan !recordRef) = Event $ \sub ->
-  subscribeCached recordRef "FanSubscribed" build $ \subscribed -> liftIO $ do
-    let fields = lazy subscribed -- see 'cacheEventImpl' for 'lazy' reason
-        subscribersRef = fanSubscribedSubscribers fields
+  subscribeCached "fan" recordRef p mapEmpty (const keySubscribers) $ \subscribed -> liftIO $ do
+    let fields = lazy subscribed -- see 'cachedSubscription' for 'lazy' reason
+        subscribersRef = _cachedSubscribed_subscribers fields
+        nextIdRef = _cachedSubscribed_nextSubscriberId fields
     sub' <- evaluate sub
-    -- Unlike the key map, the finalizer never changes fanSubscribedNextId, so a
-    -- plain read and write are enough.
-    i <- readIORef $ fanSubscribedNextId fields
-    writeIORef (fanSubscribedNextId fields) $! succ i
+    -- Unlike the key map, the finalizer never changes the next id, so a plain
+    -- read and write are enough.
+    i <- readIORef nextIdRef
+    writeIORef nextIdRef $! succ i
     let removeSubscriber (FanSubscribers s) =
           let remaining = IntMap.delete i s
           in if IntMap.null remaining then Nothing else Just (FanSubscribers remaining)
     w <- mkWeakPtr sub' $ Just $ void $ atomicModifyIORef'_ subscribersRef $ mapUpdate removeSubscriber k
     let !onlySubscriber = FanSubscribers $ IntMap.singleton i w
     void $ atomicModifyIORef'_ subscribersRef $ mapInsertWith (\_ (FanSubscribers s) -> FanSubscribers $ IntMap.insert i w s) k onlySubscriber
-    currentOcc <- readIORef $ fanSubscribedOccurrence fields
-    let unsubscribeKey = do
+    currentOcc <- readIORef $ _cachedSubscribed_occurrence fields
+    let removeKeySubscriber = do
           finalize w
-          noKeys <- mapNull <$> readIORef subscribersRef
-          when noKeys $ do
-            slotSubscribed <-
-              readIORef recordRef >>= \case
-                Subscribed weakRecord -> deRefWeak weakRecord
-                _ -> pure Nothing
-            for_ slotSubscribed $ \current -> when (fanSubscribedSubscribers current == subscribersRef) $ do
-              writeIORef recordRef NotSubscribed
-              unsubscribe $ fanSubscribedParent fields
           touch sub'
-    pure $ SubscribeResult (EventSubscription unsubscribeKey (toAny subscribed) (_eventSubscription_node $ fanSubscribedParent fields)) $ mapLookup k =<< currentOcc
+    pure $ SubscribeResult (cachedSubscription "fan" recordRef subscribed removeKeySubscriber (mapNull <$> readIORef subscribersRef)) $ mapLookup k =<< currentOcc
   where
-    build = do
-      nodeId <- liftIO newNodeId
-      subscribersRef <- liftIO $ newIORef mapEmpty
-      nextIdRef <- liftIO $ newIORef 0
-      occRef <- liftIO $ newIORef Nothing
-      let checkNotReleased = checkRecordNotReleased "fan" recordRef ((== subscribersRef) . fanSubscribedSubscribers)
-      SubscribeResult parentSub parentOcc <-
-        subscribeAndRead p
-          $ debugSubscriber ("SubscriberFan " <> showNodeId' nodeId)
-          $ Subscriber
-            { subscriberPropagate = \a ->
-                {-# SCC "traverseFan" #-}
-                do
-                  liftIO checkNotReleased
-                  subs <- liftIO $ readIORef subscribersRef
-                  tracePropagate (Proxy :: Proxy x) $ show (mapSize subs) <> " keys subscribed, " <> show (mapSize a) <> " keys firing"
-                  setOccurrence "fan" occRef a
-                  mapForIntersection_ subs a $ \(FanSubscribers s) v ->
-                    withIncreasedDepth (Proxy :: Proxy x) $ WeakBag.traverseWeakIntMap_ s $ \c -> subscriberPropagate c v
-            , subscriberInvalidateHeight = \old -> do
-                checkNotReleased
-                subs <- readIORef subscribersRef
-                mapFor_ subs $ \(FanSubscribers s) ->
-                  WeakBag.traverseWeakIntMap_ s $ \c -> subscriberInvalidateHeight c old
-            , subscriberRecalculateHeight = \new -> do
-                checkNotReleased
-                subs <- readIORef subscribersRef
-                mapFor_ subs $ \(FanSubscribers s) ->
-                  WeakBag.traverseWeakIntMap_ s $ \c -> subscriberRecalculateHeight c new
-            }
-      for_ parentOcc $ setOccurrence "fan" occRef
-      pure $!
-        FanSubscribed
-          { fanSubscribedSubscribers = subscribersRef
-          , fanSubscribedNextId = nextIdRef
-          , fanSubscribedOccurrence = occRef
-          , fanSubscribedParent = parentSub
-          , fanSubscribedNodeId = nodeId
-          }
+    keySubscribers subscribersRef =
+      Subscriber
+        { subscriberPropagate = \a ->
+            {-# SCC "traverseFan" #-}
+            do
+              subs <- liftIO $ readIORef subscribersRef
+              tracePropagate (Proxy :: Proxy x) $ show (mapSize subs) <> " keys subscribed, " <> show (mapSize a) <> " keys firing"
+              mapForIntersection_ subs a $ \(FanSubscribers s) v ->
+                withIncreasedDepth (Proxy :: Proxy x) $ WeakBag.traverseWeakIntMap_ s $ \c -> subscriberPropagate c v
+        , subscriberParentHeightChanged = \change height -> case change of
+            ParentDied -> do
+              subs <- readIORef subscribersRef
+              writeIORef subscribersRef mapEmpty
+              mapFor_ subs $ \(FanSubscribers s) -> WeakBag.traverseAndEmptyWeakIntMap_ s $ \c -> subscriberParentDied c height
+            _ -> do
+              subs <- readIORef subscribersRef
+              mapFor_ subs $ \(FanSubscribers s) -> WeakBag.traverseWeakIntMap_ s $ \c -> subscriberParentHeightChanged c change height
+        }
 
 eventHold :: Hold x p -> Event x p
 eventHold !h = Event $ subscribeHoldEvent h
@@ -716,14 +764,18 @@ eventDyn !j = Event $ \sub -> getDynHold j >>= \h -> subscribeHoldEvent h sub
 
 {-# INLINE subscribeCoincidenceInner #-}
 
--- | Returns Maybe Height where Nothing means the height was not raised to the inner's height.
-subscribeCoincidenceInner :: HasSpiderTimeline x => Event x a -> Height -> CoincidenceSubscribed x a -> EventM x (Maybe a, Maybe Height, EventNode x)
+-- | Returns Maybe Height where Nothing means the height was not raised to the
+-- inner's height.
+subscribeCoincidenceInner :: HasSpiderTimeline x => Event x a -> Height -> CoincidenceSubscribed x a -> EventM x (Maybe a, Maybe Height, Maybe (EventNode x))
 subscribeCoincidenceInner inner outerHeight subscribed = do
-  SubscribeResult subscription@(EventSubscription _ _ innerSubd) innerOcc <- subscribeAndRead inner $ newSubscriberCoincidenceInner subscribed
-  innerHeight <- liftIO $ getEventNodeHeight innerSubd
-  let maybeRaised = raiseHeight outerHeight innerHeight
-  defer $ SomeResetCoincidence subscription $ subscribed <$ maybeRaised
-  return (innerOcc, maybeRaised, innerSubd)
+  subscribeResult <- subscribeAndRead inner $ newSubscriberCoincidenceInner subscribed
+  case subscribeResult of
+    SubscribeResult subscription@(EventSubscription _ _ innerSubd) innerOcc -> do
+      innerHeight <- liftIO $ getEventNodeHeight innerSubd
+      let maybeRaised = raiseHeight outerHeight innerHeight
+      defer $ SomeResetCoincidence subscription $ subscribed <$ maybeRaised
+      return (innerOcc, maybeRaised, Just innerSubd)
+    EventDead -> return (Nothing, Nothing, Nothing)
 
 --------------------------------------------------------------------------------
 -- Subscriber
@@ -731,9 +783,31 @@ subscribeCoincidenceInner inner outerHeight subscribed = do
 
 data Subscriber x a = Subscriber
   { subscriberPropagate :: !(a -> EventM x ())
-  , subscriberInvalidateHeight :: !(Height -> IO ())
-  , subscriberRecalculateHeight :: !(Height -> IO ())
+  , subscriberParentHeightChanged :: !(ParentHeightChange -> Height -> IO ())
   }
+
+-- One field for all three kinds of change keeps 'Subscriber' and its closures
+-- small; these changes are rare next to propagation. The height is passed as a
+-- separate argument so that notifications don't allocate.
+data ParentHeightChange
+  = -- | The height is the parent's height before the invalidation.
+    ParentHeightInvalidated
+  | -- | The height is the parent's new height.
+    ParentHeightRecalculated
+  | -- | The parent died. The height is its height before death.
+    ParentDied
+
+{-# INLINE subscriberInvalidateHeight #-}
+subscriberInvalidateHeight :: Subscriber x a -> Height -> IO ()
+subscriberInvalidateHeight sub = subscriberParentHeightChanged sub ParentHeightInvalidated
+
+{-# INLINE subscriberRecalculateHeight #-}
+subscriberRecalculateHeight :: Subscriber x a -> Height -> IO ()
+subscriberRecalculateHeight sub = subscriberParentHeightChanged sub ParentHeightRecalculated
+
+{-# INLINE subscriberParentDied #-}
+subscriberParentDied :: Subscriber x a -> Height -> IO ()
+subscriberParentDied sub = subscriberParentHeightChanged sub ParentDied
 
 {-# INLINE newSubscriberCoincidenceOuter #-}
 newSubscriberCoincidenceOuter :: forall x b. HasSpiderTimeline x => CoincidenceSubscribed x b -> Subscriber x (Event x b)
@@ -745,12 +819,13 @@ newSubscriberCoincidenceOuter subscribed =
           do
             outerHeight <- liftIO $ readIORef $ coincidenceSubscribedHeight subscribed
             tracePropagate (Proxy :: Proxy x) $ "  outerHeight = " <> show outerHeight
-            (occ, maybeRaisedToInnerHeight, innerSubd) <- subscribeCoincidenceInner a outerHeight subscribed
+            (occ, maybeRaisedToInnerHeight, maybeInnerSubd) <- subscribeCoincidenceInner a outerHeight subscribed
             tracePropagate (Proxy :: Proxy x) $ "  isJust occ = " <> show (isJust occ)
             tracePropagate (Proxy :: Proxy x) $ "  innerHeight = " <> show maybeRaisedToInnerHeight
 
-            liftIO $ writeIORef (coincidenceSubscribedInnerParent subscribed) $ Just innerSubd
-            scheduleClear $ coincidenceSubscribedInnerParent subscribed
+            for_ maybeInnerSubd $ \innerSubd -> do
+              liftIO $ writeIORef (coincidenceSubscribedInnerParent subscribed) $ Just innerSubd
+              scheduleClear $ coincidenceSubscribedInnerParent subscribed
             case occ of
               Nothing ->
                 for_ maybeRaisedToInnerHeight $ \innerHeight -> liftIO $ do
@@ -761,8 +836,9 @@ newSubscriberCoincidenceOuter subscribed =
               Just o ->
                 -- Since it's already firing, no need to adjust height
                 subscriberPropagate (coincidenceSubscribedSubscriber subscribed) o
-      , subscriberInvalidateHeight = \_ -> invalidateCoincidenceHeight subscribed
-      , subscriberRecalculateHeight = \_ -> recalculateCoincidenceHeight subscribed
+      , subscriberParentHeightChanged = coincidenceParentHeightChanged subscribed $ do
+          writeIORef (coincidenceSubscribedOuterParent subscribed) Nothing
+          changeHeightToDead (coincidenceSubscribedNode subscribed) (subscriberParentDied $ coincidenceSubscribedSubscriber subscribed)
       }
 
 {-# INLINE newSubscriberCoincidenceInner #-}
@@ -770,31 +846,31 @@ newSubscriberCoincidenceInner :: forall x a. HasSpiderTimeline x => CoincidenceS
 newSubscriberCoincidenceInner subscribed =
   debugSubscriber ("SubscriberCoincidenceInner" <> showNodeId subscribed) $
     (coincidenceSubscribedSubscriber subscribed)
-      { subscriberInvalidateHeight = \_ -> invalidateCoincidenceHeight subscribed
-      , subscriberRecalculateHeight = \_ -> recalculateCoincidenceHeight subscribed
+      { subscriberParentHeightChanged =
+          coincidenceParentHeightChanged subscribed $ error "coincidence: the inner parent died"
       }
 
--- Callers apply this to the 'WeakBag' only, and GHC inlines an INLINE function
--- only when it is applied to all the arguments on its left-hand side, hence
--- the lambda.
-{- HLINT ignore invalidateBagHeight "Redundant lambda" -}
-{-# INLINE invalidateBagHeight #-}
-invalidateBagHeight :: WeakBag (Subscriber x a) -> Height -> IO ()
-invalidateBagHeight subscribers = \old -> WeakBag.traverse_ subscribers $ \sub -> subscriberInvalidateHeight sub old
+{-# INLINE coincidenceParentHeightChanged #-}
+coincidenceParentHeightChanged :: CoincidenceSubscribed x a -> IO () -> ParentHeightChange -> Height -> IO ()
+coincidenceParentHeightChanged subscribed onParentDeath change _ = case change of
+  ParentHeightInvalidated -> invalidateCoincidenceHeight subscribed
+  ParentHeightRecalculated -> recalculateCoincidenceHeight subscribed
+  ParentDied -> onParentDeath
 
--- See 'invalidateBagHeight' for why this uses a lambda.
-{- HLINT ignore recalculateBagHeight "Redundant lambda" -}
-{-# INLINE recalculateBagHeight #-}
-recalculateBagHeight :: WeakBag (Subscriber x a) -> Height -> IO ()
-recalculateBagHeight subscribers = \new -> WeakBag.traverse_ subscribers $ \sub -> subscriberRecalculateHeight sub new
-
--- | Propagate everything at the current height
-propagate :: forall x a. HasSpiderTimeline x => a -> WeakBag (Subscriber x a) -> EventM x ()
-propagate a subscribers = withIncreasedDepth (Proxy :: Proxy x) $
-  -- Note: in the following traversal, we do not visit nodes that are added to the list during our traversal; they are new events, which will necessarily have full information already, so there is no need to traverse them
-  -- TODO: Should we check if nodes already have their values before propagating?  Maybe we're re-doing work
-  WeakBag.traverse_ subscribers $
-    \s -> subscriberPropagate s a
+{-# INLINE bagSubscriber #-}
+bagSubscriber :: forall x a. HasSpiderTimeline x => WeakBag (Subscriber x a) -> Subscriber x a
+bagSubscriber subscribers =
+  Subscriber
+    { subscriberPropagate = \a ->
+        withIncreasedDepth (Proxy :: Proxy x) $
+          -- Note: in the following traversal, we do not visit nodes that are added to the list during our traversal; they are new events, which will necessarily have full information already, so there is no need to traverse them
+          -- TODO: Should we check if nodes already have their values before propagating?  Maybe we're re-doing work
+          WeakBag.traverse_ subscribers $
+            \sub -> subscriberPropagate sub a
+    , subscriberParentHeightChanged = \change height -> case change of
+        ParentDied -> WeakBag.traverseAndEmpty_ subscribers $ \sub -> subscriberParentDied sub height
+        _ -> WeakBag.traverse_ subscribers $ \sub -> subscriberParentHeightChanged sub change height
+    }
 
 --------------------------------------------------------------------------------
 -- EventNode
@@ -803,14 +879,24 @@ propagate a subscribers = withIncreasedDepth (Proxy :: Proxy x) $
 toAny :: a -> Any
 toAny = unsafeCoerce
 
--- | A node of the graph on which the height protocol operates. Not every
--- combinator is a node. A combinator such as 'cacheEvent' or 'fan' fires
--- exactly when its parent fires, so the subscriptions that it returns carry
--- the node of the parent instead of a node of its own.
+{- Note [Parent-change parents]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A node such as merge or switch has two kinds of parents. It occurs when one of
+its current parents occurs. A parent-change parent doesn't make it occur, but
+its occurrence changes the node's current parents:
+
+\* switch: the update events of the holds that its behavior reads
+  ('searchReadSet'), so it can have many.
+\* merge: its change event, which adds and removes parents.
+\* coincidence: its outer event, whose occurrence becomes the current parent
+  until the end of the frame.
+-}
+
 data EventNode x = EventNode
   { eventNodeHeightRef :: {-# UNPACK #-} !(IORef Height)
-  -- ^ The height of the node.
-  , eventNodeGetParents :: !(IfDebugCycles (IO [EventNode x]))
+  , eventNodeKind :: !(EventNodeKind x)
+  , eventNodeMembership :: !(IORef (ReachabilityForestMembership x))
   , eventNodeWhoCreated :: !(IfDebugCycles (IO [String]))
   }
 
@@ -828,21 +914,121 @@ ifDebugCycles :: a -> IfDebugCycles a
 ifDebugCycles _ = ()
 #endif
 
-{-# INLINE mkEventNode #-}
-mkEventNode
-  :: MonadIO m
-  => Height
-  -> IO [EventNode x]
-  -> IO [String]
-  -> m (EventNode x)
-mkEventNode initialHeight getParents whoCreatedNode = liftIO $ do
+-- | Used by the root event search to to find a node's parents. These are only
+-- the kind of nodes that have their own heightRef.
+data EventNodeKind x where
+  HeadENode :: !(IORef (HeadEState x a)) -> EventNodeKind x
+  NowNode :: EventNodeKind x
+  RootNode :: EventNodeKind x
+  SwitchNode :: !(IORef (SwitchState x a)) -> !(Subscriber x a) -> EventNodeKind x
+  CoincidenceNode :: !(IORef (Maybe (EventSubscription x))) -> !(IORef (Maybe (EventNode x))) -> EventNodeKind x
+  MergeNode
+    :: FoldableMap map
+    => !(IORef (MergeChangeSubscription x))
+    -> !(IORef (map s))
+    -> MergeGetSubscription x s
+    -> !(Subscriber x (map v))
+    -> EventNodeKind x
+
+{-# INLINE newEventNode #-}
+newEventNode :: MonadIO m => Height -> EventNodeKind x -> IO [String] -> m (EventNode x)
+newEventNode initialHeight kind whoCreatedNode = liftIO $ do
   heightRef <- newIORef initialHeight
+  membershipRef <- newIORef $ case kind of
+    RootNode -> RootEventNotInReachabilityForest
+    _ -> NotInReachabilityForest unnumbered
   pure
     EventNode
       { eventNodeHeightRef = heightRef
-      , eventNodeGetParents = ifDebugCycles getParents
+      , eventNodeKind = kind
+      , eventNodeMembership = membershipRef
       , eventNodeWhoCreated = ifDebugCycles whoCreatedNode
       }
+
+-- | Like 'anyM' on the parents of the node (see Note [Parent-change parents]).
+-- The parent-change parents are traversed first because if those connect to a
+-- live root we want to know that asap.
+anyParent :: HasSpiderTimeline x => EventNode x -> (EventNode x -> IO Bool) -> IO Bool
+anyParent node predicate = case eventNodeKind node of
+  HeadENode stateRef ->
+    readIORef stateRef >>= \case
+      HeadEStateSubscribed subscribed -> predicate $ _eventSubscription_node $ headESubscribedParent subscribed
+      _ -> pure False
+  NowNode -> pure False
+  RootNode -> pure False
+  -- See Note [Parent-change parents]
+  SwitchNode stateRef _ ->
+    readIORef stateRef >>= \case
+      SwitchLive _ switchReadSetRef _ parent ->
+        searchReadSet predicate switchReadSetRef ||^ predicate (_eventSubscription_node parent)
+      SwitchWithDeadCurrentParent _ switchReadSetRef _ -> searchReadSet predicate switchReadSetRef
+      SwitchDead -> pure False
+      SwitchParentUnsubscribed -> pure False
+  CoincidenceNode outerParentRef innerParentRef ->
+    ( readIORef outerParentRef >>= \case
+        Just outerParent -> predicate $ _eventSubscription_node outerParent
+        Nothing -> pure False
+    )
+      ||^ ( readIORef innerParentRef >>= \case
+              Nothing -> pure False
+              Just innerNode -> predicate innerNode
+          )
+  -- Root searches run at the end of a frame, when every merge has subscribed
+  -- to its change event.
+  MergeNode changeSubscriptionRef parentsRef getParent _ ->
+    ( readIORef changeSubscriptionRef >>= \case
+        MergeChangeSubscribed changeSubscription -> predicate $ _eventSubscription_node changeSubscription
+        _ -> pure False
+    )
+      ||^ (readIORef parentsRef >>= \parents -> mapAnyM parents (predicate . _eventSubscription_node . getParent))
+
+-- | Whether the node is a candidate for the live root event search. Only merge
+-- and switch nodes with a live parent-change event but with a dead current
+-- event go in. (Only a cycle through their parent-change parents could be
+-- keeping them marked alive.)
+needsRootEventSearch :: EventNode x -> IO Bool
+needsRootEventSearch node = case eventNodeKind node of
+  SwitchNode stateRef _ ->
+    readIORef stateRef >>= \case
+      SwitchWithDeadCurrentParent {} -> pure True
+      _ -> pure False
+  MergeNode changeSubscriptionRef parentsRef _ _ ->
+    readIORef changeSubscriptionRef >>= \case
+      MergeChangeUnsubscribed -> pure False
+      _ -> mapNull <$> readIORef parentsRef
+  HeadENode _ -> pure False
+  NowNode -> pure False
+  RootNode -> pure False
+  CoincidenceNode _ _ -> pure False
+
+-- | Marks a root-event search candidate dead ('needsRootEventSearch') once no
+-- root event reaches it.
+markUnreachableNodeDead :: HasSpiderTimeline x => EventNode x -> IO ()
+markUnreachableNodeDead node = case eventNodeKind node of
+  SwitchNode stateRef sub ->
+    readIORef stateRef >>= \case
+      SwitchWithDeadCurrentParent _ _ weakInvalidator -> do
+        -- Finalized so that 'invalidate' doesn't queue the switch while a
+        -- subscription keeps its record alive.
+        finalize weakInvalidator
+        writeIORef stateRef SwitchDead
+        changeHeightToDead node (subscriberParentDied sub)
+      _ -> error "markUnreachableNodeDead: the switch has a current parent"
+  MergeNode changeSubscriptionRef _ _ sub -> do
+    writeIORef changeSubscriptionRef MergeChangeDead
+    changeHeightToDead node (subscriberParentDied sub)
+  _ -> error "markUnreachableNodeDead: only a switch or a merge can be a candidate"
+
+{-# INLINE (||^) #-}
+(||^) :: Monad m => m Bool -> m Bool -> m Bool
+first ||^ second =
+  first >>= \case
+    True -> pure True
+    False -> second
+
+{-# INLINE whenM #-}
+whenM :: Monad m => m Bool -> m () -> m ()
+whenM condition action = condition >>= (`when` action)
 
 getEventNodeHeight :: EventNode x -> IO Height
 getEventNodeHeight node = readIORef $ eventNodeHeightRef node
@@ -853,10 +1039,17 @@ eventSubscriptionHeightRef = eventNodeHeightRef . _eventSubscription_node
 
 {-# INLINE eventSubscriptionHeight #-}
 eventSubscriptionHeight :: EventSubscription x -> IO Height
-eventSubscriptionHeight = getEventNodeHeight . _eventSubscription_node
+eventSubscriptionHeight = readIORef . eventSubscriptionHeightRef
+
+{-# INLINE unlessDead #-}
+unlessDead :: MonadIO m => IORef Height -> a -> m a -> m a
+unlessDead heightRef resultIfDead actionIfNotDead =
+  liftIO (readIORef heightRef) >>= \case
+    DeadHeight -> pure resultIfDead
+    _ -> actionIfNotDead
 
 #ifdef DEBUG_CYCLES
-walkInvalidHeightParents :: EventNode x -> IO [EventNode x]
+walkInvalidHeightParents :: HasSpiderTimeline x => EventNode x -> IO [EventNode x]
 walkInvalidHeightParents s0 = do
   traversedRef <- newIORef []
   let loop s = do
@@ -864,7 +1057,7 @@ walkInvalidHeightParents s0 = do
         when (isUnmarkedInvalidHeight h) $ do
           writeIORef (eventNodeHeightRef s) $! invalidHeightBeingTraversed
           modifyIORef' traversedRef (s :)
-          mapM_ loop =<< eventNodeGetParents s
+          void $ anyParent s $ \parent -> False <$ loop parent
   loop s0
   subscribers <- readIORef traversedRef
   forM_ subscribers $ \s -> writeIORef (eventNodeHeightRef s) $! invalidHeight
@@ -873,9 +1066,10 @@ walkInvalidHeightParents s0 = do
 
 {-# INLINE subscribeHoldEvent #-}
 subscribeHoldEvent :: Hold x p -> Subscriber x p -> EventM x (SubscribeResult x p)
-subscribeHoldEvent h subscriber = do
-  HoldLive e _ _ <- liftIO $ readIORef $ holdState h
-  subscribeAndRead e subscriber
+subscribeHoldEvent h subscriber =
+  liftIO (readIORef (holdState h)) >>= \case
+    HoldConstant -> pure EventDead
+    HoldLive e _ _ -> subscribeAndRead e subscriber
 
 --------------------------------------------------------------------------------
 -- Behavior
@@ -900,7 +1094,7 @@ behaviorPull !p = Behavior $ do
   val <- liftIO $ readIORef $ pullValue p
   case val of
     Just subscribed -> do
-      trackRead (pullSubscribedInvalidators subscribed) $ ReadSetPull subscribed
+      trackRead (pullSubscribedInvalidators subscribed) $ ReadSetPull p
       liftIO $ touch $ pullSubscribedOwnInvalidator subscribed
       return $ pullSubscribedValue subscribed
     Nothing -> do
@@ -909,18 +1103,17 @@ behaviorPull !p = Behavior $ do
       parentsRef <- liftIO $ newIORef ReadSetEmpty
       !holdInits <- asks behaviorEnvHoldInits
       a <- liftIO $ runBehaviorM (pullCompute p) $ BehaviorEnv (Just wi) (Just parentsRef) holdInits
-      inv0 <- maybeToList <$> asks behaviorEnvInvalidator
-      invsRef <- liftIO $ newIORef $! InvalidatorList (length inv0) invalidatorPruneThreshold inv0
       parents <- liftIO $ readIORef parentsRef
+      invalidatorsRef <- liftIO $ newIORef emptyInvalidatorList
       let subscribed =
             PullSubscribed
               { pullSubscribedValue = a
-              , pullSubscribedInvalidators = invsRef
+              , pullSubscribedInvalidators = invalidatorsRef
               , pullSubscribedOwnInvalidator = i
               , pullSubscribedParents = parents
               }
       liftIO $ writeIORef (pullValue p) $ Just subscribed
-      asks behaviorEnvParents >>= mapM_ (\r -> liftIO $ modifyIORef' r $ ReadSetPull subscribed)
+      trackRead invalidatorsRef $ ReadSetPull p
       return a
 
 behaviorDyn :: Patch p => Dyn x p -> Behavior x (PatchTarget p)
@@ -930,8 +1123,9 @@ behaviorDyn !d = Behavior $ readHoldTracked =<< getDynHold d
 readHoldTracked :: Hold x p -> BehaviorM x (PatchTarget p)
 readHoldTracked h = do
   result <- liftIO $ readIORef $ holdValue h
-  HoldLive _ invalidators _ <- liftIO $ readIORef $ holdState h
-  trackRead invalidators $ ReadSetHold h
+  liftIO (readIORef (holdState h)) >>= \case
+    HoldLive _ invalidators _ -> trackRead invalidators $ ReadSetHold h
+    HoldConstant -> pure ()
   liftIO $ touch h -- Otherwise, if this gets inlined enough, the hold's parent reference may get collected
   return result
 
@@ -1040,6 +1234,8 @@ data HoldState x p
     -- The event field must stay lazy, or holds cannot be defined before their
     -- input events.
     HoldLive (Event x p) !(IORef (InvalidatorList x)) !(Maybe (EventSubscription x))
+  | -- | The updates event is dead.
+    HoldConstant
 
 -- | A statically allocated 'SpiderTimeline'
 data Global
@@ -1083,8 +1279,33 @@ data EventEnv x
   , eventEnvRootClears :: !(IORef [Some RootClear])
   , eventEnvCurrentHeight :: !(IORef Height) -- Needed for Subscribe
   , eventEnvResetCoincidences :: !(IORef [SomeResetCoincidence x]) -- Needed for Subscribe
-  , eventEnvPendingRecalculations :: !(IORef [SomeRecalculateHeight x])
+  , eventEnvQueuedRootRetirements :: !(IORef [IO ()]) -- Root retirements queued since the last frame
+  , eventEnvOnEndCallbacks :: !(IORef [IO ()]) -- For events that died in this frame
+  , eventEnvNodesToMarkDeadAtEndOfFrame :: !(IORef [IO ()]) -- For 'now' and fired 'headE' nodes. They run after every height change of the frame, so a node that dies has a valid height
   , eventEnvDelayedMerges :: !(IORef (HeightQueue (EventM x ())))
+  , eventEnvNow :: !(IORef (Maybe (Event x ()))) -- The 'now' event of this frame, or 'Nothing' before the first call of 'now' in this frame
+  , eventEnvRootEventSearch :: {-# NOUNPACK #-} !(RootEventSearchState x)
+  }
+
+data RootEventSearchState x = RootEventSearchState
+  { rootEventSearchLastReachabilityTreeChildKey :: !(IORef ReachabilityTreeChildKey)
+  , rootEventSearchNodesToRelink :: !(IORef [EventNode x])
+  -- ^ Nodes that may have lost their path to a root event since the last
+  -- 'markUnreachableNodesDead': a switch or merge outside the reachability
+  -- forest that has no current parents left ('queueIfCandidate'), or a node in
+  -- the forest that lost its reachability tree parent
+  -- ('dropReachabilityTreeParent').
+  , rootEventSearchUnreachableVertexCache :: !(IORef PreorderNumberIntervals)
+  -- ^ The vertices of root event searches (nodes and read sets, see
+  -- 'PreorderNumber') that aren't reached by any root event. Empty outside of
+  -- 'withUnreachableVertexCache'.
+  , rootEventSearchHighestPreorderNumber :: !(IORef PreorderNumber)
+  , rootEventSearchPreorderNumberBeforeRunningSearch :: !(IORef PreorderNumber)
+  -- ^ A vertex numbered higher than this was visited by the running search
+  -- ('checkVisitedAndLowerLowLink').
+  , rootEventSearchLowLinkOfVertexBeingVisited :: !(IORef PreorderNumber)
+  -- ^ Tarjan's low link. 'numberVertexAndSearchParents' saves the caller's
+  -- value and restores it combined with the callee's.
   }
 
 {-# INLINE runEventM #-}
@@ -1094,6 +1315,10 @@ runEventM = unEventM
 {-# INLINE spiderEventEnv #-}
 spiderEventEnv :: forall x. HasSpiderTimeline x => EventEnv x
 spiderEventEnv = _spiderTimeline_eventEnv (unSTE (spiderTimeline :: SpiderTimelineEnv x))
+
+{-# INLINE rootEventSearchState #-}
+rootEventSearchState :: forall x. HasSpiderTimeline x => RootEventSearchState x
+rootEventSearchState = eventEnvRootEventSearch $ spiderEventEnv @x
 
 asksEventEnv :: forall x a. HasSpiderTimeline x => (EventEnv x -> a) -> EventM x a
 asksEventEnv f = pure $ f $ spiderEventEnv @x
@@ -1204,7 +1429,10 @@ hold v0 e = do
 data BehaviorReadSet x
   = ReadSetEmpty
   | forall p. ReadSetHold (Hold x p) !(BehaviorReadSet x)
-  | forall a. ReadSetPull (PullSubscribed x a) !(BehaviorReadSet x)
+  | forall a. ReadSetPull (Pull x a) !(BehaviorReadSet x)
+  | -- | The read set of a pull, with the preorder number of its last visit
+    -- ('searchReadSet').
+    ReadSetWithPreorderNumber {-# UNPACK #-} !PreorderNumber !(BehaviorReadSet x)
 
 data BehaviorEnv x = BehaviorEnv
   { behaviorEnvInvalidator :: !(Maybe (Weak (Invalidator x)))
@@ -1232,6 +1460,78 @@ data PullSubscribed x a
   , pullSubscribedParents :: !(BehaviorReadSet x) -- Need to keep parent behaviors alive, or they won't let us know when they're invalidated
   }
 
+-- | Searches the update events of the holds that a read set reaches, directly
+-- or through pulls, until @predicate@ returns True. For a switch these are
+-- its parent-change events.
+--
+-- A root event search can reach the read set of a pull on many paths (k levels
+-- of pulls that each read the level below twice give 2^k), so the read set is a
+-- vertex of the root event search of its own, and the search goes through it
+-- once. The search writes the read set's preorder number into the pull's
+-- 'PullSubscribed' ('ReadSetWithPreorderNumber'). A switch's read set needs no
+-- number: the switch's node has one.
+--
+-- A pull that never changes again keeps the holds whose update events died,
+-- so the search drops the constant holds from each read set in which
+-- it passed one.
+searchReadSet :: forall x. HasSpiderTimeline x => (EventNode x -> IO Bool) -> IORef (BehaviorReadSet x) -> IO Bool
+searchReadSet predicate readSetRef = do
+  passedConstantHoldRef <- newIORef False
+  let searchParents = \case
+        ReadSetEmpty -> pure False
+        ReadSetHold h rest ->
+          readIORef (holdState h) >>= \case
+            HoldLive _ _ (Just subscription) -> predicate (_eventSubscription_node subscription) ||^ searchParents rest
+            HoldConstant -> do
+              writeIORef passedConstantHoldRef True
+              searchParents rest
+            -- A read of a 'Dyn' registers its hold before the hold's init, but
+            -- root event searches run after 'runHoldInits', so only a search
+            -- after a frame that an exception aborted gets here.
+            HoldLive _ _ Nothing -> error "searchReadSet: reached a hold that has not been initialized"
+        ReadSetPull parentPull rest -> searchPull parentPull ||^ searchParents rest
+        ReadSetWithPreorderNumber _ rest -> searchParents rest
+      searchPull :: Pull x a -> IO Bool
+      searchPull parentPull =
+        readIORef (pullValue parentPull) >>= \case
+          Nothing
+            | debugFrame -> error "searchReadSet: reached an invalidated pull"
+            | otherwise -> pure True
+          Just subscribed -> do
+            let (preorderNumber, parents) = case pullSubscribedParents subscribed of
+                  ReadSetWithPreorderNumber number rest -> (number, rest)
+                  readSet -> (unnumbered, readSet)
+                env = rootEventSearchState @x
+            checkVisitedAndLowerLowLink env preorderNumber >>= \case
+              True -> pure False
+              False -> numberVertexAndSearchParents env $ \newNumber -> do
+                let writeNumberedReadSet readSet =
+                      writeIORef (pullValue parentPull) $ Just subscribed {pullSubscribedParents = ReadSetWithPreorderNumber newNumber readSet}
+                writeNumberedReadSet parents
+                searchAndDropConstantHolds writeNumberedReadSet parents
+      -- @passedConstantHoldRef@ is for one read set, so the search of a
+      -- pull's read set saves the value of the read set that contains the
+      -- pull.
+      searchAndDropConstantHolds writeReadSet parents = do
+        passedInContainingReadSet <- readIORef passedConstantHoldRef
+        writeIORef passedConstantHoldRef False
+        found <- searchParents parents
+        passedConstantHold <- readIORef passedConstantHoldRef
+        when passedConstantHold $ writeReadSet =<< dropConstantHolds parents
+        writeIORef passedConstantHoldRef passedInContainingReadSet
+        pure found
+  readIORef readSetRef >>= searchAndDropConstantHolds (writeIORef readSetRef)
+
+dropConstantHolds :: BehaviorReadSet x -> IO (BehaviorReadSet x)
+dropConstantHolds = \case
+  ReadSetEmpty -> pure ReadSetEmpty
+  ReadSetHold h rest ->
+    readIORef (holdState h) >>= \case
+      HoldConstant -> dropConstantHolds rest
+      _ -> ReadSetHold h <$> dropConstantHolds rest
+  ReadSetPull p rest -> ReadSetPull p <$> dropConstantHolds rest
+  ReadSetWithPreorderNumber _ rest -> dropConstantHolds rest
+
 data Pull x a
   = Pull
   { pullValue :: !(IORef (Maybe (PullSubscribed x a)))
@@ -1257,9 +1557,15 @@ data Root x k
   = Root
   { rootOccurrence :: !(IORef (DMap k Identity)) -- The currently-firing occurrence of this event
   , rootSubscribed :: !(IORef (DMap k (RootKey x)))
-  , rootInit :: !(forall a. k a -> RootTrigger x a -> IO (IO ()))
+  , rootInit :: !(IORef (RootInit x k))
+  -- ^ The setup callback.
   , rootNode :: {-# NOUNPACK #-} !(EventNode x)
   }
+
+newtype RootInit x k = RootInit (forall a. k a -> RootTrigger x a -> IO (IO ()))
+
+retiredRootInit :: RootInit x k
+retiredRootInit = RootInit $ \_ _ -> error "subscribeAndReadRoot: a retired root is being set up"
 
 data SomeHoldInit x = forall p. Patch p => SomeHoldInit !(Hold x p)
 
@@ -1280,11 +1586,17 @@ data MergeSubscribedParentWithMove x k a = MergeSubscribedParentWithMove
   , _mergeSubscribedParentWithMove_key :: !(IORef (k a))
   }
 
-class IsMap (map :: (i -> Type) -> Type) where
-  type MapKey map :: i -> Type
-  mapEmpty :: map v
+-- Separate from 'IsMap', so that the 'DMap' instance doesn't need 'GCompare'.
+-- This makes the dictionary a static value.
+class FoldableMap (map :: (i -> Type) -> Type) where
   mapNull :: map v -> Bool
   mapSize :: map v -> Int
+  mapFor_ :: Monad m => map v -> (forall a. v a -> m ()) -> m ()
+  mapAnyM :: Monad m => map v -> (forall a. v a -> m Bool) -> m Bool
+
+class FoldableMap map => IsMap (map :: (i -> Type) -> Type) where
+  type MapKey map :: i -> Type
+  mapEmpty :: map v
   mapLookup :: MapKey map a -> map v -> Maybe (v a)
   mapInsert :: MapKey map a -> v a -> map v -> map v
   mapInsertLookup :: MapKey map a -> v a -> map v -> (Maybe (v a), map v)
@@ -1292,15 +1604,18 @@ class IsMap (map :: (i -> Type) -> Type) where
   mapInsertWith :: (v a -> v a -> v a) -> MapKey map a -> v a -> map v -> map v
   mapUpdate :: (v a -> Maybe (v a)) -> MapKey map a -> map v -> map v
   mapForIntersection_ :: Monad m => map v -> map w -> (forall a. v a -> w a -> m ()) -> m ()
-  mapFor_ :: Monad m => map v -> (forall a. v a -> m ()) -> m ()
   mapToList :: map v -> [DSum (MapKey map) v]
   mapFromDistinctAscList :: [DSum (MapKey map) v] -> map v
+
+instance FoldableMap (DMap k) where
+  mapNull = DMap.null
+  mapSize = DMap.size
+  mapFor_ m f = DMap.foldrWithKey (\_ v rest -> f v >> rest) (pure ()) m
+  mapAnyM m f = DMap.foldrWithKey (\_ v rest -> f v ||^ rest) (pure False) m
 
 instance GCompare k => IsMap (DMap k) where
   type MapKey (DMap k) = k
   mapEmpty = DMap.empty
-  mapNull = DMap.null
-  mapSize = DMap.size
   mapLookup = DMap.lookup
   mapInsert = DMap.insert
   mapInsertLookup k v m = (DMap.lookup k m, DMap.insert k v m)
@@ -1310,17 +1625,20 @@ instance GCompare k => IsMap (DMap k) where
   mapForIntersection_ left right f =
     DMap.foldrWithKey (\_ (Pair v w) rest -> f v w >> rest) (pure ()) $
       DMap.intersectionWithKey (const Pair) left right
-  mapFor_ m f = DMap.foldrWithKey (\_ v rest -> f v >> rest) (pure ()) m
   mapToList = DMap.toList
   mapFromDistinctAscList = DMap.fromDistinctAscList
 
 newtype IntMapOf a v = IntMapOf (IntMap (v a))
 
+instance FoldableMap (IntMapOf a) where
+  mapNull (IntMapOf m) = IntMap.null m
+  mapSize (IntMapOf m) = IntMap.size m
+  mapFor_ (IntMapOf m) f = traverse_ f m
+  mapAnyM (IntMapOf m) f = IntMap.foldr (\v rest -> f v ||^ rest) (pure False) m
+
 instance IsMap (IntMapOf a) where
   type MapKey (IntMapOf a) = Const2 Int a
   mapEmpty = IntMapOf IntMap.empty
-  mapNull (IntMapOf m) = IntMap.null m
-  mapSize (IntMapOf m) = IntMap.size m
   mapLookup (Const2 k) (IntMapOf m) = IntMap.lookup k m
   mapInsert (Const2 k) v (IntMapOf m) = IntMapOf $ IntMap.insert k v m
   mapInsertLookup (Const2 k) v (IntMapOf m) = IntMapOf <$> IntMap.insertLookupWithKey (\_ new _ -> new) k v m
@@ -1328,7 +1646,6 @@ instance IsMap (IntMapOf a) where
   mapInsertWith f (Const2 k) v (IntMapOf m) = IntMapOf $ IntMap.insertWith f k v m
   mapUpdate f (Const2 k) (IntMapOf m) = IntMapOf $ IntMap.update f k m
   mapForIntersection_ (IntMapOf left) (IntMapOf right) f = traverse_ (uncurry f) $ IntMap.intersectionWith (,) left right
-  mapFor_ (IntMapOf m) f = traverse_ f m
   mapToList (IntMapOf m) = (\(k, v) -> Const2 k :=> v) <$> IntMap.toList m
   mapFromDistinctAscList entries = IntMapOf $ IntMap.fromDistinctAscList $ fmap toPair entries
     where
@@ -1337,16 +1654,8 @@ instance IsMap (IntMapOf a) where
 
 newtype FanSubscribers x v a = FanSubscribers (IntMap (Weak (Subscriber x (v a))))
 
-newtype Fan x map v = Fan (IORef (SubscribedRecord (FanSubscribed x map v)))
-
--- We don't re-use WeakBag in Fan so that we can get atomic modification of the entire 'fanSubscribedSubscribers':
-data FanSubscribed x map v = FanSubscribed
-  { fanSubscribedSubscribers :: {-# UNPACK #-} !(IORef (map (FanSubscribers x v)))
-  , fanSubscribedNextId :: {-# UNPACK #-} !(IORef Int)
-  , fanSubscribedOccurrence :: {-# UNPACK #-} !(IORef (Maybe (map v)))
-  , fanSubscribedParent :: {-# UNPACK #-} !(EventSubscription x)
-  , fanSubscribedNodeId :: {-# UNPACK #-} !NodeId
-  }
+-- We don't re-use WeakBag in Fan so that we can get atomic modification of the entire key map.
+newtype Fan x map v = Fan (IORef (SubscribedRecord (CachedSubscribed x (map (FanSubscribers x v)) (map v))))
 
 {-# INLINE newFan #-}
 newFan :: IO (Fan x map v)
@@ -1366,6 +1675,8 @@ switchSubscribedHeight = eventNodeHeightRef . switchSubscribedNode
 
 data SwitchState x a
   = SwitchLive !(Behavior x (Event x a)) !(IORef (BehaviorReadSet x)) !(Weak (Invalidator x)) !(EventSubscription x)
+  | SwitchWithDeadCurrentParent !(Behavior x (Event x a)) !(IORef (BehaviorReadSet x)) !(Weak (Invalidator x))
+  | SwitchDead
   | SwitchParentUnsubscribed
 
 data CoincidenceSubscribed x a
@@ -1373,7 +1684,8 @@ data CoincidenceSubscribed x a
   { coincidenceSubscribedNode :: {-# NOUNPACK #-} !(EventNode x)
   , coincidenceSubscribedSubscriber :: !(Subscriber x a)
   , coincidenceSubscribedOuterParent :: !(IORef (Maybe (EventSubscription x)))
-  -- ^ Nothing once unsubscribed.
+  -- ^ 'Nothing' once the outer parent died or the coincidence was
+  -- unsubscribed. From then on its height doesn't change.
   , coincidenceSubscribedInnerParent :: !(IORef (Maybe (EventNode x)))
   , coincidenceSubscribedNodeId :: {-# UNPACK #-} !NodeId
   }
@@ -1529,66 +1841,94 @@ switchUncached = switchUncachedImpl
 switchUncachedImpl :: forall x a. HasSpiderTimeline x => Behavior x (Event x a) -> Event x a
 switchUncachedImpl b = Event $ \sub -> do
   stateRef <- liftIO $ newIORef $ error "switchUncached: current parent not yet subscribed"
-  node <-
-    mkEventNode
-      (error "switchUncached: height not yet known")
-      ( readIORef stateRef >>= \case
-          SwitchLive _ _ _ parent -> pure [_eventSubscription_node parent]
-          SwitchParentUnsubscribed -> pure []
-      )
-      (whoCreatedIORef stateRef)
+  node <- newEventNode (error "switchUncached: height not yet known") (SwitchNode stateRef sub) (whoCreatedIORef stateRef)
   let heightRef = eventNodeHeightRef node
   invalidatorRef <- liftIO $ newIORef $ error "switchUncached: invalidator not yet created"
-  readSetRef <- liftIO $ newIORef ReadSetEmpty -- TODO: This should be unnecessary, because it will always be filled with just the single parent behavior
+  readSetRef <- liftIO $ newIORef ReadSetEmpty
   nid <- liftIO newNodeId
   let !subscribed =
         SwitchSubscribed
           { switchSubscribedNode = node
           , switchSubscribedSubscriber =
               debugSubscriber ("SubscriberSwitch" <> showNodeId subscribed) $
-                ownHeightSubscriber heightRef (subscriberInvalidateHeight sub) (subscriberRecalculateHeight sub) (subscriberPropagate sub)
+                ownHeightSubscriber heightRef sub $
+                  readIORef stateRef >>= \case
+                    SwitchLive behavior switchReadSetRef weakInvalidator _ -> do
+                      writeIORef stateRef $ SwitchWithDeadCurrentParent behavior switchReadSetRef weakInvalidator
+                      parentsDied node
+                    _ -> error "switch: a current parent died, but the switch's current parent had already died"
           , switchSubscribedOwnInvalidator = invalidatorRef
           , switchSubscribedState = stateRef
           , switchSubscribedNodeId = nid
           }
   liftIO $ writeIORef invalidatorRef =<< newInvalidatorSwitch subscribed
   holdInits <- getDeferralQueue
-  SubscribeResult subscription parentOcc <- liftIO $
-    subscribeSwitchCurrentParent subscribed b readSetRef holdInits $
-      \parent subscriber -> runEventM $ subscribeAndRead parent subscriber
-  liftIO $ writeIORef heightRef =<< eventSubscriptionHeight subscription
-  pure $
-    SubscribeResult
-      ( EventSubscription
-          { _eventSubscription_unsubscribe = do
-              readIORef stateRef >>= \case
-                SwitchLive _ _ weakInvalidator parent -> do
-                  unsubscribe parent
-                  finalize weakInvalidator
-                SwitchParentUnsubscribed -> pure ()
-              writeIORef stateRef SwitchParentUnsubscribed
-          , _eventSubscription_retained = toAny subscribed
-          , _eventSubscription_node = node
-          }
-      )
-      parentOcc
+  (currentParent, weakInvalidator) <- liftIO $ readSwitchBehavior subscribed b readSetRef holdInits
+  liftIO (readIORef readSetRef) >>= \case
+    -- The behavior going into the switch is constant, so make the
+    -- switch its current parent from now/save ourselves a node:
+    ReadSetEmpty -> subscribeAndRead currentParent sub
+    _ -> do
+      parentResult <-
+        liftIO $
+          subscribeSwitchToCurrentParent subscribed b readSetRef weakInvalidator currentParent $
+            \parent subscriber -> runEventM $ subscribeAndRead parent subscriber
+      (height, parentOcc) <- liftIO $ case parentResult of
+        SubscribeResult subscription parentOcc -> do
+          parentHeight <- eventSubscriptionHeight subscription
+          pure (parentHeight, parentOcc)
+        EventDead -> do
+          parentsReplaced node
+          pure (zeroHeight, Nothing)
+      liftIO $ writeIORef heightRef $! height
+      pure $
+        SubscribeResult
+          ( EventSubscription
+              { _eventSubscription_unsubscribe = do
+                  latestWeakInvalidator <-
+                    readIORef stateRef >>= \case
+                      SwitchLive _ _ stateWeakInvalidator stateCurrentParent -> stateWeakInvalidator <$ unsubscribe stateCurrentParent
+                      SwitchWithDeadCurrentParent _ _ stateWeakInvalidator -> pure stateWeakInvalidator
+                      _ -> error "switch: unsubscribe from a switch that has died or unsubscribed"
+                  finalize latestWeakInvalidator
+                  writeIORef stateRef SwitchParentUnsubscribed
+                  parentsReplaced node
+              , _eventSubscription_retained = toAny subscribed
+              , _eventSubscription_node = node
+              }
+          )
+          parentOcc
 
-{-# INLINE subscribeSwitchCurrentParent #-}
-subscribeSwitchCurrentParent
+{-# INLINE readSwitchBehavior #-}
+readSwitchBehavior
   :: SwitchSubscribed x a
   -> Behavior x (Event x a)
   -> IORef (BehaviorReadSet x)
   -> IORef [SomeHoldInit x]
-  -> (Event x a -> Subscriber x a -> IO (SubscribeResult x a))
-  -> IO (SubscribeResult x a)
-subscribeSwitchCurrentParent subscribed parentBehavior readSetRef holdInits subscribeToParent = do
+  -> IO (Event x a, Weak (Invalidator x))
+readSwitchBehavior subscribed parentBehavior readSetRef holdInits = do
   i <- readIORef $ switchSubscribedOwnInvalidator subscribed
   wi <- mkWeakPtrWithDebug i "InvalidatorSwitch"
+  writeIORef readSetRef ReadSetEmpty
   e <-
     runBehaviorM (readBehaviorTracked parentBehavior) $
       BehaviorEnv (Just wi) (Just readSetRef) holdInits
+  pure (e, wi)
+
+{-# INLINE subscribeSwitchToCurrentParent #-}
+subscribeSwitchToCurrentParent
+  :: SwitchSubscribed x a
+  -> Behavior x (Event x a)
+  -> IORef (BehaviorReadSet x)
+  -> Weak (Invalidator x)
+  -> Event x a
+  -> (Event x a -> Subscriber x a -> IO (SubscribeResult x a))
+  -> IO (SubscribeResult x a)
+subscribeSwitchToCurrentParent subscribed parentBehavior readSetRef wi e subscribeToParent = do
   result <- subscribeToParent e $ switchSubscribedSubscriber subscribed
-  writeIORef (switchSubscribedState subscribed) $! SwitchLive parentBehavior readSetRef wi $ subscribeSubscription result
+  writeIORef (switchSubscribedState subscribed) $! case result of
+    SubscribeResult subscription _ -> SwitchLive parentBehavior readSetRef wi subscription
+    EventDead -> SwitchWithDeadCurrentParent parentBehavior readSetRef wi
   pure result
 
 -- The inner events on coincidence have the type of the Reflex instance, so that
@@ -1609,15 +1949,7 @@ coincidenceUncachedImpl :: forall x a. HasSpiderTimeline x => Event x (R.Event (
 coincidenceUncachedImpl outer = Event $ \sub -> do
   outerParentRef <- liftIO $ newIORef $ error "coincidenceUncached: outer parent not yet subscribed"
   innerParentRef <- liftIO $ newIORef Nothing
-  node <-
-    mkEventNode
-      (error "coincidenceUncached: height not yet known")
-      ( do
-          outerParents <- maybeToList . fmap _eventSubscription_node <$> readIORef outerParentRef
-          innerParents <- maybeToList <$> readIORef innerParentRef
-          pure $ outerParents <> innerParents
-      )
-      (whoCreatedIORef outerParentRef)
+  node <- newEventNode (error "coincidenceUncached: height not yet known") (CoincidenceNode outerParentRef innerParentRef) (whoCreatedIORef outerParentRef)
   let heightRef = eventNodeHeightRef node
   nid <- liftIO newNodeId
   let !subscribed =
@@ -1628,32 +1960,34 @@ coincidenceUncachedImpl outer = Event $ \sub -> do
           , coincidenceSubscribedInnerParent = innerParentRef
           , coincidenceSubscribedNodeId = nid
           }
-  SubscribeResult outerSubscription outerOcc <- subscribeAndRead outer $ coerce $ newSubscriberCoincidenceOuter subscribed
-  liftIO $ writeIORef outerParentRef $ Just outerSubscription
-  outerHeight <- liftIO $ eventSubscriptionHeight outerSubscription
-  (occ, height, mInnerSubd) <- case outerOcc of
-    Nothing -> return (Nothing, outerHeight, Nothing)
-    Just o -> do
-      (occ, maybeRaisedToInnerHeight, innerSubd) <- subscribeCoincidenceInner (unSpiderEvent o) outerHeight subscribed
-      return (occ, fromMaybe outerHeight maybeRaisedToInnerHeight, Just innerSubd)
-  liftIO $ writeIORef heightRef $! height
-  liftIO $ writeIORef innerParentRef mInnerSubd
-  when (isJust mInnerSubd) $ scheduleClear innerParentRef
-  pure $
-    SubscribeResult
-      ( EventSubscription
-          { _eventSubscription_unsubscribe =
-              readIORef outerParentRef >>= \case
-                Just subscription -> do
-                  unsubscribe subscription
-                  writeIORef outerParentRef Nothing
-                -- A subscription is unsubscribed at most once.
-                Nothing -> error "coincidence: unsubscribe from an unsubscribed coincidence"
-          , _eventSubscription_retained = toAny subscribed
-          , _eventSubscription_node = node
-          }
-      )
-      occ
+  subscribeAndRead outer (coerce $ newSubscriberCoincidenceOuter subscribed) >>= \case
+    EventDead -> pure EventDead
+    SubscribeResult outerSubscription outerOcc -> do
+      liftIO $ writeIORef outerParentRef $ Just outerSubscription
+      outerHeight <- liftIO $ eventSubscriptionHeight outerSubscription
+      (occ, height, mInnerSubd) <- case outerOcc of
+        Nothing -> return (Nothing, outerHeight, Nothing)
+        Just o -> do
+          (occ, maybeRaisedToInnerHeight, maybeInnerSubd) <- subscribeCoincidenceInner (unSpiderEvent o) outerHeight subscribed
+          return (occ, fromMaybe outerHeight maybeRaisedToInnerHeight, maybeInnerSubd)
+      liftIO $ writeIORef heightRef $! height
+      liftIO $ writeIORef innerParentRef mInnerSubd
+      when (isJust mInnerSubd) $ scheduleClear innerParentRef
+      pure $
+        SubscribeResult
+          ( EventSubscription
+              { _eventSubscription_unsubscribe =
+                  readIORef outerParentRef >>= \case
+                    Just subscription -> do
+                      unsubscribe subscription
+                      writeIORef outerParentRef Nothing
+                      parentsReplaced node
+                    Nothing -> error "coincidence: unsubscribe from a coincidence that has died or unsubscribed"
+              , _eventSubscription_retained = toAny subscribed
+              , _eventSubscription_node = node
+              }
+          )
+          occ
 
 -- | Propagate root triggers and process delayed merges, then run the
 -- given read action. Runs inside the single 'runFrame' of
@@ -1669,10 +2003,12 @@ propagateAndRead roots after = do
       writeIORef occRef $! DMap.insert k occurrence occBefore
       return occBefore
     when (DMap.null occBefore) $ scheduleRootClear occRef
+    -- Retirement removes every key from 'rootSubscribed', so the trigger of a
+    -- retired root propagates nothing.
     subscribed <- liftIO $ do
       entry <- DMap.lookup k <$> readIORef subscribedRef
       maybe (pure Nothing) (deRefWeak . rootKeySubscribed) entry
-    for_ subscribed $ propagate a . rootSubscribedSubscribers
+    for_ subscribed $ \s -> subscriberPropagate (bagSubscriber $ rootSubscribedSubscribers s) a
   delayedRef <- asksEventEnv eventEnvDelayedMerges
   let go = do
         delayed <- liftIO $ readIORef delayedRef
@@ -1715,14 +2051,14 @@ debugSubscriber description subscribed = Subscriber
     subscriberPropagate = \m -> do
       tracePropagate (Proxy :: Proxy x) ("subscriberPropagate: " <> description)
       subscriberPropagate subscribed m
-  , subscriberInvalidateHeight = \old -> do
-      traceInvalidateHeight $ "subscriberInvalidateHeight: " <> description <> ", old = " <> show old
-      subscriberInvalidateHeight subscribed old
-      traceInvalidateHeight $ "subscriberInvalidateHeight: " <> description <> ", done"
-  , subscriberRecalculateHeight = \new -> do
-      traceInvalidateHeight $ "subscriberRecalculateHeight: " <> description <> ", new = " <> show new
-      subscriberRecalculateHeight subscribed new
-      traceInvalidateHeight $ "subscriberRecalculateHeight: " <> description <> ", done"
+  , subscriberParentHeightChanged = \change height -> do
+      let changeDescription = case change of
+            ParentHeightInvalidated -> "invalidated, old = " <> show height
+            ParentHeightRecalculated -> "recalculated, new = " <> show height
+            ParentDied -> "parent died, height before death = " <> show height
+      traceInvalidateHeight $ "subscriberParentHeightChanged: " <> description <> ", " <> changeDescription
+      subscriberParentHeightChanged subscribed change height
+      traceInvalidateHeight $ "subscriberParentHeightChanged: " <> description <> ", done"
   }
 
 
@@ -1760,7 +2096,7 @@ traceM _ getMessage = do
 #else
 
 {-# INLINE withIncreasedDepth #-}
-withIncreasedDepth ::  proxy x -> m a -> m a
+withIncreasedDepth :: proxy x -> m a -> m a
 withIncreasedDepth _ = id
 
 {-# INLINE tracePropagate #-}
@@ -1828,7 +2164,7 @@ instance Show EventLoopException where
     then "no location information, compile with profiling enabled for stack tree"
     else showStacks stacks
 
-throwEventLoopException :: EventNode x -> IO a
+throwEventLoopException :: HasSpiderTimeline x => EventNode x -> IO a
 throwEventLoopException subscribed = do
   nodesInvolvedInCycle <- walkInvalidHeightParents subscribed
   stacks <- forM nodesInvolvedInCycle eventNodeWhoCreated
@@ -1859,8 +2195,6 @@ data SomeResetCoincidence x = forall a. SomeResetCoincidence !(EventSubscription
 
 data SomeRaisedCoincidence x = forall a. SomeRaisedCoincidence (CoincidenceSubscribed x a)
 
-newtype SomeRecalculateHeight x = SomeRecalculateHeight (IO ())
-
 runBehaviorM :: BehaviorM x a -> BehaviorEnv x -> IO a
 runBehaviorM a = runReaderIO (unBehaviorM a)
 
@@ -1884,7 +2218,7 @@ getDynHold d = do
       return h
 
 subscribeAndReadRoot :: forall k x a. (GCompare k, HasSpiderTimeline x) => k a -> Root x k -> Subscriber x a -> IO (SubscribeResult x a)
-subscribeAndReadRoot k r sub = do
+subscribeAndReadRoot k r sub = unlessDead (eventNodeHeightRef (rootNode r)) EventDead $ do
   entry <- DMap.lookup k <$> readIORef (rootSubscribed r)
   live <- case entry of
     Just RootKey {rootKeySubscribed = w} -> fmap (w,) <$> deRefWeak w
@@ -1894,10 +2228,11 @@ subscribeAndReadRoot k r sub = do
     Nothing ->
       {-# SCC "missRoot" #-}
       do
-        for_ entry $ runRootKeyTeardown (rootSubscribed r) . rootKeyTeardown
+        for_ entry $ runRootKeyTeardown (rootSubscribed r) k . rootKeyTeardown
         subscribers <- WeakBag.empty
         tracePropagate (Proxy :: Proxy x) "subscribeAndReadRoot: calling rootInit"
-        teardown <- rootInit r k $ RootTrigger (rootOccurrence r) (rootSubscribed r) k
+        RootInit initialize <- readIORef $ rootInit r
+        teardown <- initialize k $ RootTrigger (rootOccurrence r) (rootSubscribed r) k
         nid <- newNodeId
         let !subscribed =
               RootSubscribed
@@ -1905,10 +2240,10 @@ subscribeAndReadRoot k r sub = do
                 , rootSubscribedNodeId = nid
                 }
         teardownVar <- newMVar $ Just teardown
-        weakSubscribed <- mkWeakPtr subscribed $ Just $ runRootKeyTeardown (rootSubscribed r) teardownVar
+        weakSubscribed <- mkWeakPtr subscribed $ Just $ runRootKeyTeardown (rootSubscribed r) k teardownVar
         void $ atomicModifyIORef'_ (rootSubscribed r) $ DMap.insert k $ RootKey weakSubscribed teardownVar
         pure (weakSubscribed, lazy subscribed)
-  let fields = lazy subscribed -- 'lazy' used as in 'cacheEventImpl'
+  let fields = lazy subscribed -- 'lazy' used as in 'cachedSubscription'
       subscribers = rootSubscribedSubscribers fields
   ticket <- WeakBag.insert sub subscribers
   occ <- coerce . DMap.lookup k <$> readIORef (rootOccurrence r)
@@ -1918,17 +2253,17 @@ subscribeAndReadRoot k r sub = do
         when noSubscribers $ finalize weakSubscribed
         touch ticket
   return $ SubscribeResult (EventSubscription unsubscribeRoot (toAny subscribed) (rootNode r)) occ
-  where
-    runRootKeyTeardown :: IORef (DMap k (RootKey x)) -> MVar (Maybe (IO ())) -> IO ()
-    runRootKeyTeardown rootMap teardownVar = Control.Exception.mask $ \restore -> do
-      teardown <- takeMVar teardownVar
-      restore (sequence_ teardown)
-        `Control.Exception.finally` ( do
-                                        putMVar teardownVar Nothing
-                                        void
-                                          $ atomicModifyIORef'_ rootMap
-                                          $ DMap.update (\e -> if rootKeyTeardown e == teardownVar then Nothing else Just e) k
-                                    )
+
+runRootKeyTeardown :: GCompare k => IORef (DMap k (RootKey x)) -> k a -> MVar (Maybe (IO ())) -> IO ()
+runRootKeyTeardown rootMap k teardownVar = Control.Exception.mask $ \restore -> do
+  teardown <- takeMVar teardownVar
+  restore (sequence_ teardown)
+    `Control.Exception.finally` ( do
+                                    putMVar teardownVar Nothing
+                                    void
+                                      $ atomicModifyIORef'_ rootMap
+                                      $ DMap.update (\e -> if rootKeyTeardown e == teardownVar then Nothing else Just e) k
+                                )
 
 newtype EventSelectorInt x a = EventSelectorInt {selectInt :: Int -> Event x a}
 
@@ -1995,13 +2330,23 @@ mergeCheapWithMoveImpl nt = genericMergeCheap _mergeSubscribedParentWithMove_sub
   where
     updateMe :: MergeUpdateFunc (DMap k) v x (PatchDMapWithMove k q) (MergeSubscribedParentWithMove x k)
     updateMe subscriber heightBagRef oldParents p = do
-      -- Prepare new parents for insertion
-      let subscribeParent :: forall a. k a -> Event x (v a) -> EventM x (MergeSubscribedParentWithMove x k a)
+      let subscribeParent :: forall a. k a -> Event x (v a) -> EventM x (Maybe (MergeSubscribedParentWithMove x k a))
           subscribeParent k e = do
             keyRef <- liftIO $ newIORef k
-            (`MergeSubscribedParentWithMove` keyRef) . subscribeSubscription
-              <$> subscribeMergeParent heightBagRef e (subscriber $ liftIO $ readIORef keyRef)
-      p' <- PatchDMapWithMove.traversePatchDMapWithMoveWithKey (\k q -> subscribeParent k (nt q)) p
+            subscribeMergeParent heightBagRef e (subscriber $ liftIO $ readIORef keyRef) >>= \case
+              SubscribeResult subscription _ -> pure $ Just $ MergeSubscribedParentWithMove subscription keyRef
+              EventDead -> pure Nothing
+          subscribeNode :: forall a. k a -> PatchDMapWithMove.NodeInfo k q a -> EventM x (PatchDMapWithMove.NodeInfo k (MergeSubscribedParentWithMove x k) a)
+          subscribeNode k ni = do
+            from <- case PatchDMapWithMove._nodeInfo_from ni of
+              PatchDMapWithMove.From_Insert q ->
+                maybe PatchDMapWithMove.From_Delete PatchDMapWithMove.From_Insert <$> subscribeParent k (nt q)
+              PatchDMapWithMove.From_Delete -> pure PatchDMapWithMove.From_Delete
+              PatchDMapWithMove.From_Move fromKey -> pure $ PatchDMapWithMove.From_Move fromKey
+            pure $ PatchDMapWithMove.NodeInfo from $ PatchDMapWithMove._nodeInfo_to ni
+      p' <-
+        PatchDMapWithMove.unsafePatchDMapWithMove
+          <$> DMap.traverseWithKey subscribeNode (PatchDMapWithMove.unPatchDMapWithMove p)
       -- Collect old parents for deletion and update the keys of moved parents
       let moveOrDelete :: forall a. k a -> PatchDMapWithMove.NodeInfo k q a -> MergeSubscribedParentWithMove x k a -> Constant (EventM x (Maybe (EventSubscription x))) a
           moveOrDelete _ ni parent = Constant $ case getComposeMaybe $ PatchDMapWithMove._nodeInfo_to ni of
@@ -2047,6 +2392,8 @@ type MergeInitFunc map v t x s =
 data MergeChangeSubscription x
   = MergeChangeNotSubscribed
   | MergeChangeSubscribed !(EventSubscription x)
+  | -- | The parent set can only shrink.
+    MergeChangeDead
   | MergeChangeUnsubscribed
 
 {-# INLINE initMergeParents #-}
@@ -2058,11 +2405,16 @@ initMergeParents
   -> MergeInitFunc map v (map q) x s
 initMergeParents nt parentAt initialParents subscriber heightBagRef = do
   occurrencesRef <- liftIO $ newIORef mapEmpty
-  parents <- forM (mapToList initialParents) $ \(k :=> e) -> do
-    (getKey, toParent) <- parentAt k
-    SubscribeResult subscription parentOcc <- subscribeMergeParent heightBagRef (nt e) (subscriber getKey)
-    liftIO $ for_ parentOcc $ modifyIORef' occurrencesRef . mapInsert k
-    pure $ k :=> toParent subscription
+  let subscribeParents :: [DSum (MapKey map) q] -> EventM x [DSum (MapKey map) s]
+      subscribeParents [] = pure []
+      subscribeParents ((k :=> e) : rest) = do
+        (getKey, toParent) <- parentAt k
+        subscribeMergeParent heightBagRef (nt e) (subscriber getKey) >>= \case
+          SubscribeResult subscription parentOcc -> do
+            liftIO $ for_ parentOcc $ modifyIORef' occurrencesRef . mapInsert k
+            ((k :=> toParent subscription) :) <$> subscribeParents rest
+          EventDead -> subscribeParents rest
+  parents <- subscribeParents $ mapToList initialParents
   occurrences <- liftIO $ readIORef occurrencesRef
   pure (occurrences, mapFromDistinctAscList parents)
 
@@ -2076,11 +2428,14 @@ updateMergeParents nt subscriber heightBagRef oldParents patch =
   foldM updateParent ([], oldParents) $ mapToList patch
   where
     updateParent (subscriptionsToKill, parents) (k :=> ComposeMaybe maybeEvent) = do
+      -- A patch that inserts an event that has died has the same effect as a
+      -- patch that deletes the key.
       (maybeOldSubscribed, newParents) <- case maybeEvent of
         Nothing -> pure $ mapDeleteLookup k parents
-        Just e -> do
-          newParent <- MergeSubscribedParent . subscribeSubscription <$> subscribeMergeParent heightBagRef (nt e) (subscriber $ pure k)
-          pure $ mapInsertLookup k newParent parents
+        Just e ->
+          subscribeMergeParent heightBagRef (nt e) (subscriber $ pure k) >>= \case
+            SubscribeResult subscription _ -> pure $ mapInsertLookup k (MergeSubscribedParent subscription) parents
+            EventDead -> pure $ mapDeleteLookup k parents
       for_ maybeOldSubscribed $
         liftIO . forgetMergeParentHeight heightBagRef . unMergeSubscribedParent
       pure
@@ -2091,7 +2446,10 @@ updateMergeParents nt subscriber heightBagRef oldParents patch =
 subscribeMergeParent :: IORef HeightBag -> Event x a -> Subscriber x a -> EventM x (SubscribeResult x a)
 subscribeMergeParent heightBagRef e sub = do
   result <- subscribeAndRead e sub
-  liftIO $ modifyIORef' heightBagRef . heightBagAddParent =<< eventSubscriptionHeight (subscribeSubscription result)
+  case result of
+    SubscribeResult subscription _ ->
+      liftIO $ modifyIORef' heightBagRef . heightBagAddParent =<< eventSubscriptionHeight subscription
+    EventDead -> pure ()
   pure result
 
 forgetMergeParentHeight :: IORef HeightBag -> EventSubscription x -> IO ()
@@ -2116,7 +2474,7 @@ checkMergeNotUnsubscribed debugNote subscribed =
       MergeChangeUnsubscribed -> error $ "merge: " <> debugNote
       _ -> pure ()
 
-checkMergeParentCount :: IsMap map => MergeSubscribed x map v s -> IO ()
+checkMergeParentCount :: FoldableMap map => MergeSubscribed x map v s -> IO ()
 checkMergeParentCount subscribed = do
   parents <- readIORef $ mergeSubscribedParents subscribed
   heights <- readIORef $ mergeSubscribedHeightBag subscribed
@@ -2143,7 +2501,7 @@ invalidateMergeHeightOnParentChange subscribed =
           case heightBagHeight heights of
             new@ValidHeight | compareHeight own new == EQ -> pure ()
             _ -> invalidateMergeHeight subscribed
-        InvalidHeight -> pure ()
+        _ -> pure ()
 
 {-# INLINE recalculateMergeHeight #-}
 recalculateMergeHeight :: MergeSubscribed x map v s -> IO ()
@@ -2156,12 +2514,23 @@ checkCycle :: HasSpiderTimeline x => MergeSubscribed x map v s -> EventM x ()
 checkCycle subscribed = do
   height <- liftIO $ readIORef $ mergeSubscribedHeight subscribed
   case height of
+    DeadHeight -> liftIO $ error "checkCycle: a node that has died is propagating"
     ValidHeight -> when debugEnabled $ do
       currentHeight <- getCurrentHeight
       when ((height `compareHeight` currentHeight) /= GT)
         $ error
         $ "checkCycle: merge height " <> show height <> " not above current height " <> show currentHeight
     InvalidHeight -> liftIO $ throwEventLoopException $ mergeSubscribedNode subscribed
+
+-- | Call this after a parent or the change event of a merge died.
+mergeParentsDied :: (HasSpiderTimeline x, FoldableMap map) => MergeSubscribed x map v s -> IO ()
+mergeParentsDied subscribed = do
+  parents <- readIORef $ mergeSubscribedParents subscribed
+  readIORef (mergeSubscribedChangeSubscription subscribed) >>= \case
+    MergeChangeDead
+      | mapNull parents ->
+          changeHeightToDead (mergeSubscribedNode subscribed) (subscriberParentDied $ mergeSubscribedSubscriber subscribed)
+    _ -> parentsDied $ mergeSubscribedNode subscribed
 
 {-# INLINE genericMergeCheap #-}
 genericMergeCheap
@@ -2174,11 +2543,7 @@ genericMergeCheap getParent getInitialSubscribers updateFunc d = Event $ \sub ->
   heightBagRef <- liftIO $ newIORef heightBagEmpty
   parentsRef :: IORef (map s) <- liftIO $ newIORef $ error "merge: parentsRef not yet initialized"
   changeSubdRef <- liftIO $ newIORef MergeChangeNotSubscribed
-  node <-
-    mkEventNode
-      (error "merge: heightRef not yet initialized")
-      (fmap (\(_ :=> parent) -> _eventSubscription_node (getParent parent)) . mapToList <$> readIORef parentsRef)
-      (whoCreatedIORef changeSubdRef)
+  node <- newEventNode (error "merge: heightRef not yet initialized") (MergeNode changeSubdRef parentsRef getParent sub) (whoCreatedIORef changeSubdRef)
   let -- Without 'lazy', GHC makes the closures below capture the individual
       -- fields instead of the whole record.
       subscribed =
@@ -2225,35 +2590,46 @@ genericMergeCheap getParent getInitialSubscribers updateFunc d = Event $ \sub ->
                    -- Only schedule the firing once
                    height <- liftIO $ readIORef $ mergeSubscribedHeight fields
                    scheduleMerge height $ mergeSubscribedPropagateAtHeight fields
-             , subscriberInvalidateHeight = \old -> do
-                 heights <- readIORef $ mergeSubscribedHeightBag fields
-                 let heights' = heightBagInvalidateParent old heights
-                 writeIORef (mergeSubscribedHeightBag fields) $! heights'
-                 own <- readIORef $ mergeSubscribedHeight fields
-                 case own of
-                   ValidHeight ->
-                     when
-                       (compareHeight (heightBagSuccHeight heights') (heightBagSuccHeight heights) == LT)
-                       (invalidateMergeHeight fields)
-                   InvalidHeight -> pure ()
-             , subscriberRecalculateHeight = \new -> do
-                 modifyIORef' (mergeSubscribedHeightBag fields) $ heightBagRecalculateParent new
-                 own <- readIORef $ mergeSubscribedHeight fields
-                 case own of
-                   ValidHeight -> when (compareHeight own new /= GT) $ invalidateMergeHeight fields
-                   InvalidHeight -> pure ()
-                 recalculateMergeHeight fields
+             , subscriberParentHeightChanged = \change height -> case change of
+                 ParentHeightInvalidated -> do
+                   heights <- readIORef $ mergeSubscribedHeightBag fields
+                   let heights' = heightBagInvalidateParent height heights
+                   writeIORef (mergeSubscribedHeightBag fields) $! heights'
+                   own <- readIORef $ mergeSubscribedHeight fields
+                   case own of
+                     ValidHeight ->
+                       when
+                         (compareHeight (heightBagSuccHeight heights') (heightBagSuccHeight heights) == LT)
+                         (invalidateMergeHeight fields)
+                     _ -> pure ()
+                 ParentHeightRecalculated -> do
+                   modifyIORef' (mergeSubscribedHeightBag fields) $ heightBagRecalculateParent height
+                   own <- readIORef $ mergeSubscribedHeight fields
+                   case own of
+                     ValidHeight -> when (compareHeight own height /= GT) $ invalidateMergeHeight fields
+                     _ -> pure ()
+                   recalculateMergeHeight fields
+                 ParentDied -> do
+                   k <- runEventM getKey
+                   modifyIORef' (mergeSubscribedParents fields) $ mapUpdate (const Nothing) k
+                   modifyIORef' (mergeSubscribedHeightBag fields) $ heightBagRemoveParent height
+                   when debugEnabled $ checkMergeParentCount fields
+                   mergeParentsDied fields
              }
 
       -- TODO: Be able to run as much of this as possible promptly
       updateParents patch =
         liftIO (readIORef $ mergeSubscribedChangeSubscription subscribed) >>= \case
           MergeChangeUnsubscribed -> return []
+          MergeChangeDead | debugFrame -> error "merge: an occurrence of a dead change event"
           _ -> do
             oldParents <- liftIO $ readIORef $ mergeSubscribedParents subscribed
             (subscriptionsToKill, newParents) <- updateFunc parentSubscriber (mergeSubscribedHeightBag subscribed) oldParents patch
             liftIO $ writeIORef (mergeSubscribedParents subscribed) $! newParents
             when debugEnabled $ liftIO $ checkMergeParentCount subscribed
+            liftIO
+              $ parentsRemoved (mergeSubscribedNode subscribed)
+              $ map _eventSubscription_node subscriptionsToKill
             return subscriptionsToKill
 
       deferParentUpdate patch = defer $ SomeMergeUpdate (updateParents patch) subscribed
@@ -2274,14 +2650,24 @@ genericMergeCheap getParent getInitialSubscribers updateFunc d = Event $ \sub ->
     SomeMergeInit $
       liftIO (readIORef $ mergeSubscribedChangeSubscription subscribed) >>= \case
         MergeChangeNotSubscribed -> do
-          let changeSubscriber = terminalSubscriber $ \patch ->
+          let changeEventDied =
+                readIORef (mergeSubscribedChangeSubscription subscribed) >>= \case
+                  MergeChangeSubscribed _ -> do
+                    writeIORef (mergeSubscribedChangeSubscription subscribed) MergeChangeDead
+                    mergeParentsDied subscribed
+                  MergeChangeDead -> pure ()
+                  _ -> error "merge: the change event of an unsubscribed merge died"
+              changeSubscriber = terminalSubscriber changeEventDied $ \patch ->
                 {-# SCC "traverseMergeChange" #-}
                 do
                   tracePropagate (Proxy :: Proxy x) "SubscriberMerge/Change"
                   deferParentUpdate patch
-          SubscribeResult changeSubscription change <- subscribeAndRead (dynamicUpdated d) changeSubscriber
-          for_ change deferParentUpdate
-          liftIO $ writeIORef (mergeSubscribedChangeSubscription subscribed) $ MergeChangeSubscribed changeSubscription
+          subscribeAndRead (dynamicUpdated d) changeSubscriber >>= \case
+            SubscribeResult changeSubscription change -> do
+              for_ change deferParentUpdate
+              liftIO $ writeIORef (mergeSubscribedChangeSubscription subscribed) $ MergeChangeSubscribed changeSubscription
+            EventDead -> liftIO $ writeIORef (mergeSubscribedChangeSubscription subscribed) MergeChangeDead
+          liftIO $ parentsReplaced (mergeSubscribedNode subscribed)
         _ -> pure ()
   let unsubscribeAll = do
         parents <- readIORef $ mergeSubscribedParents subscribed
@@ -2291,6 +2677,7 @@ genericMergeCheap getParent getInitialSubscribers updateFunc d = Event $ \sub ->
           MergeChangeSubscribed changeSubscription -> unsubscribe changeSubscription
           _ -> pure ()
         writeIORef (mergeSubscribedChangeSubscription subscribed) MergeChangeUnsubscribed
+        parentsReplaced node
   pure $ SubscribeResult (EventSubscription unsubscribeAll (toAny subscribed) node) occ
 
 {-# NOINLINE [0] mergeInt #-}
@@ -2325,10 +2712,11 @@ mergeIntCheapImpl = coerceEvent . genericMergeCheap unMergeSubscribedParent getI
       occurrencesRef <- liftIO $ newIORef IntMap.empty
       parentsRef <- liftIO $ newIORef IntMap.empty
       forM_ (IntMap.toList initialParents) $ \(k, e) -> do
-        SubscribeResult subscription parentOcc <- subscribeMergeParent heightBagRef (eventOfIdentity e) (subscriber $ pure $ Const2 k)
-        liftIO $ do
-          for_ parentOcc $ \occurrence -> modifyIORef' occurrencesRef $ IntMap.insert k occurrence
-          modifyIORef' parentsRef $ IntMap.insert k $ MergeSubscribedParent subscription
+        subscribeMergeParent heightBagRef (eventOfIdentity e) (subscriber $ pure $ Const2 k) >>= \case
+          SubscribeResult subscription parentOcc -> liftIO $ do
+            for_ parentOcc $ \occurrence -> modifyIORef' occurrencesRef $ IntMap.insert k occurrence
+            modifyIORef' parentsRef $ IntMap.insert k $ MergeSubscribedParent subscription
+          EventDead -> pure ()
       occurrences <- liftIO $ readIORef occurrencesRef
       parents <- liftIO $ readIORef parentsRef
       pure (IntMapOf occurrences, IntMapOf parents)
@@ -2374,15 +2762,19 @@ initHold (SomeHoldInit h) = do
               withIncreasedDepth (Proxy :: Proxy x) $
                 tracePropagate (Proxy :: Proxy x) ("initHold: assigning Hold" <> showNodeId h)
               defer $ {-# SCC "assignment" #-} SomeAssignment valueRef invalidators new
-      SubscribeResult subscription occ <- subscribeAndRead e $ terminalSubscriber $ \a ->
+          becomeConstant = writeIORef (holdState h) HoldConstant
+      subscribeResult <- subscribeAndRead e $ terminalSubscriber becomeConstant $ \a ->
         {-# SCC "traverseHold" #-}
         do
           when debugPropagate $ traceM (Proxy :: Proxy x) $ liftIO $ do
             InvalidatorList n _ _ <- readIORef invalidators
             return $ "SubscriberHold" <> showNodeId h <> ": " <> show n
           applyPatch a
-      for_ occ applyPatch
-      liftIO $ writeIORef (holdState h) $ HoldLive e invalidators $ Just subscription
+      case subscribeResult of
+        SubscribeResult subscription occ -> do
+          for_ occ applyPatch
+          liftIO $ writeIORef (holdState h) $ HoldLive e invalidators $ Just subscription
+        EventDead -> liftIO becomeConstant
     _ -> pure ()
 
 initDyn :: HasSpiderTimeline x => SomeDynInit x -> EventM x ()
@@ -2399,12 +2791,23 @@ newEventEnv = do
   toClearRef <- newIORef []
   toClearRootRef <- newIORef []
   coincidenceInfosRef <- newIORef []
-  pendingRecalculationsRef <- newIORef []
+  queuedRootRetirementsRef <- newIORef []
+  onEndCallbacksRef <- newIORef []
+  nodesToMarkDeadAtEndOfFrameRef <- newIORef []
   delayedRef <- newIORef heightQueueEmpty
-  return $ EventEnv toAssignRef holdInitRef dynInitRef mergeUpdateRef mergeInitRef toClearRef toClearRootRef heightRef coincidenceInfosRef pendingRecalculationsRef delayedRef
+  nowRef <- newIORef Nothing
+  lastReachabilityTreeChildKeyRef <- newIORef $ ReachabilityTreeChildKey 0
+  nodesToRelinkRef <- newIORef []
+  unreachableVertexCacheRef <- newIORef noPreorderNumberIntervals
+  highestRootEventSearchPreorderNumberRef <- newIORef unnumbered
+  preorderNumberBeforeRunningRootEventSearchRef <- newIORef unnumbered
+  lowLinkOfVertexBeingVisitedByRootEventSearchRef <- newIORef unnumbered
+  pure
+    $ EventEnv toAssignRef holdInitRef dynInitRef mergeUpdateRef mergeInitRef toClearRef toClearRootRef heightRef coincidenceInfosRef queuedRootRetirementsRef onEndCallbacksRef nodesToMarkDeadAtEndOfFrameRef delayedRef nowRef
+    $ RootEventSearchState lastReachabilityTreeChildKeyRef nodesToRelinkRef unreachableVertexCacheRef highestRootEventSearchPreorderNumberRef preorderNumberBeforeRunningRootEventSearchRef lowLinkOfVertexBeingVisitedByRootEventSearchRef
 
 clearEventEnv :: EventEnv x -> IO ()
-clearEventEnv (EventEnv toAssignRef holdInitRef dynInitRef mergeUpdateRef mergeInitRef toClearRef toClearRootRef heightRef coincidenceInfosRef _pendingRecalculationsRef delayedRef) = do
+clearEventEnv (EventEnv toAssignRef holdInitRef dynInitRef mergeUpdateRef mergeInitRef toClearRef toClearRootRef heightRef coincidenceInfosRef _queuedRootRetirementsRef _onEndCallbacksRef _nodesToMarkDeadAtEndOfFrameRef delayedRef _nowRef _rootEventSearch) = do
   writeIORef toAssignRef []
   writeIORef holdInitRef []
   writeIORef dynInitRef []
@@ -2429,6 +2832,13 @@ clearEventEnv (EventEnv toAssignRef holdInitRef dynInitRef mergeUpdateRef mergeI
 -- | Run an event action outside of a frame
 runFrame :: forall x a. HasSpiderTimeline x => EventM x a -> SpiderHost x a -- TODO: This function also needs to hold the mutex
 runFrame a = SpiderHost $ do
+  do
+    queuedRootRetirements <- readIORef $ eventEnvQueuedRootRetirements env
+    unless (null queuedRootRetirements) $ do
+      sequence_ =<< atomicModifyIORef' (eventEnvQueuedRootRetirements env) ([],)
+      checkNoInitPending env
+      markUnreachableNodesDead $ eventEnvRootEventSearch env
+  writeIORef (eventEnvNow env) Nothing
   let go = do
         result <- a
         runHoldInits (eventEnvHoldInits env) (eventEnvDynInits env) (eventEnvMergeInits env) -- This must happen before doing the assignments, in case subscribing a Hold causes existing Holds to be read by the newly-propagated events
@@ -2458,12 +2868,18 @@ runFrame a = SpiderHost $ do
   clearEventEnv env
   let reconnectSwitch unsubscribes (SomeSwitchSubscribed subscribed) =
         {-# SCC "switchSubscribed" #-}
-        readIORef (switchSubscribedState subscribed) >>= \case
-          SwitchLive behavior readSetRef _ oldSubscription -> do
-            writeIORef readSetRef ReadSetEmpty
-            _ <- subscribeSwitchCurrentParent subscribed behavior readSetRef (eventEnvHoldInits env) subscribeReconnect
-            pure (unsubscribe oldSubscription : unsubscribes)
-          SwitchParentUnsubscribed -> throwIO $ ErrorCall "runFrame: an unsubscribed switch was invalidated"
+        do
+          let reconnect behavior readSetRef = do
+                (currentParent, weakInvalidator) <- readSwitchBehavior subscribed behavior readSetRef (eventEnvHoldInits env)
+                void $ subscribeSwitchToCurrentParent subscribed behavior readSetRef weakInvalidator currentParent subscribeReconnect
+                checkNoInitPending env
+                parentsReplaced (switchSubscribedNode subscribed)
+          (behavior, readSetRef, unsubscribeOldCurrentParent) <-
+            readIORef (switchSubscribedState subscribed) >>= \case
+              SwitchLive behavior readSetRef _ oldSubscription -> pure (behavior, readSetRef, unsubscribe oldSubscription)
+              SwitchWithDeadCurrentParent behavior readSetRef _ -> pure (behavior, readSetRef, pure ())
+              _ -> throwIO $ ErrorCall "runFrame: a dead or unsubscribed switch was invalidated"
+          (unsubscribeOldCurrentParent : unsubscribes) <$ reconnect behavior readSetRef
   oldCurrentParentUnsubscribes <- foldM reconnectSwitch [] toReconnect
   liftIO $ mapM_ unsubscribe mergeSubscriptionsToKill
   liftIO $ sequence_ oldCurrentParentUnsubscribes
@@ -2478,6 +2894,9 @@ runFrame a = SpiderHost $ do
     {-# SCC "switchSubscribed" #-}
     readIORef (switchSubscribedState subscribed) >>= \case
       SwitchParentUnsubscribed -> pure ()
+      SwitchWithDeadCurrentParent {} -> pure ()
+      -- No node dies between the reconnections and here.
+      SwitchDead -> throwIO $ ErrorCall "runFrame: a reconnected switch has died"
       SwitchLive _ _ _ parent -> do
         parentHeight <- eventSubscriptionHeight parent
         myHeight <- readIORef $ switchSubscribedHeight subscribed
@@ -2486,9 +2905,10 @@ runFrame a = SpiderHost $ do
           ValidHeight -> do
             let heightChanged = case parentHeight of
                   ValidHeight -> compareHeight parentHeight myHeight /= EQ
-                  InvalidHeight -> True
+                  _ -> True
             when heightChanged $
               subscriberInvalidateHeight (switchSubscribedSubscriber subscribed) myHeight
+          DeadHeight -> throwIO $ ErrorCall "runFrame: a switch whose current parent can occur has died"
   for_ mergeUpdates $ \(SomeMergeUpdate _ subscribed) -> invalidateMergeHeightOnParentChange subscribed
   -- Raised coincidences go back to the height of their outer parent.
   forM_ raisedCoincidences $ \(SomeRaisedCoincidence subscribed) ->
@@ -2496,17 +2916,31 @@ runFrame a = SpiderHost $ do
       Just _ -> invalidateCoincidenceHeight subscribed
       -- Unsubscribed in this frame: it keeps its height.
       Nothing -> pure ()
-  runPendingRecalculations env
+  -- 'recalculateOwnHeight' does nothing for a node that was not invalidated.
+  forM_ raisedCoincidences $ \(SomeRaisedCoincidence subscribed) -> recalculateCoincidenceHeight subscribed
   for_ mergeUpdates $ \(SomeMergeUpdate _ subscribed) -> recalculateMergeHeight subscribed
   forM_ toReconnect $ \(SomeSwitchSubscribed subscribed) ->
     readIORef (switchSubscribedState subscribed) >>= \case
-      SwitchParentUnsubscribed -> pure ()
       SwitchLive _ _ _ parent ->
         subscriberRecalculateHeight (switchSubscribedSubscriber subscribed) =<< eventSubscriptionHeight parent
+      _ -> pure ()
+  do
+    nodesToMarkDead <- readIORef $ eventEnvNodesToMarkDeadAtEndOfFrame env
+    unless (null nodesToMarkDead) $ do
+      writeIORef (eventEnvNodesToMarkDeadAtEndOfFrame env) []
+      sequence_ nodesToMarkDead
+  checkNoInitPending env
+  markUnreachableNodesDead $ eventEnvRootEventSearch env
+  do
+    onEndCallbacks <- readIORef $ eventEnvOnEndCallbacks env
+    unless (null onEndCallbacks) $ do
+      writeIORef (eventEnvOnEndCallbacks env) []
+      sequence_ onEndCallbacks
   when debugFrame $ do
-    leftover <- readIORef $ eventEnvPendingRecalculations env
-    unless (null leftover) $
-      error "runFrame: pending recalculations at frame end"
+    nodesToMarkDead <- readIORef $ eventEnvNodesToMarkDeadAtEndOfFrame env
+    unless (null nodesToMarkDead) $
+      error "runFrame: a node was queued to be marked dead after the end-of-frame queue ran"
+    checkNoPendingReachabilityWork $ eventEnvRootEventSearch env
   return result
   where
     env = spiderEventEnv @x
@@ -2527,22 +2961,33 @@ runFrame a = SpiderHost $ do
     subscribeReconnect e sub =
       {-# SCC "subscribeSwitch" #-}
       do
-        pendingRecalculationsBefore <-
-          if debugEnabled
-            then length <$> readIORef (eventEnvPendingRecalculations env)
-            else pure 0
         result <-
           runEventM $
             subscribeAndRead e sub <* runHoldInits (eventEnvHoldInits env) (eventEnvDynInits env) (eventEnvMergeInits env)
         clearOccurrences
         when debugEnabled $ do
-          when (isJust $ subscribeOccurrence result) $ error "subscribeReconnect: the new parent has an occurrence, which should be impossible when no event is firing"
+          case result of
+            SubscribeResult _ (Just _) -> error "subscribeReconnect: the new parent has an occurrence, which should be impossible when no event is firing"
+            _ -> pure ()
           toAssign <- readIORef $ eventEnvAssignments env
           coincidenceInfos <- readIORef $ eventEnvResetCoincidences env
-          pendingRecalculationsAfter <- length <$> readIORef (eventEnvPendingRecalculations env)
-          unless (null toAssign && null coincidenceInfos && pendingRecalculationsAfter == pendingRecalculationsBefore) $ error "subscribeReconnect: the reconnect subscribe deferred a hold assignment, coincidence reset or height recalculation, which should be impossible when no event is firing"
+          unless (null toAssign && null coincidenceInfos) $
+            error "subscribeReconnect: the reconnect subscribe deferred a hold assignment or a coincidence reset, which should be impossible when no event is firing"
         clearEventEnv env
         return result
+
+-- | A root event search can't follow the update event of a hold or the change
+-- event of a merge before its init, so root event searches run only after
+-- 'runHoldInits' has run every deferred init. DEBUG_FRAME checks this before
+-- each root event search.
+checkNoInitPending :: EventEnv x -> IO ()
+checkNoInitPending env =
+  when debugFrame $ do
+    holdInits <- readIORef $ eventEnvHoldInits env
+    dynInits <- readIORef $ eventEnvDynInits env
+    mergeInits <- readIORef $ eventEnvMergeInits env
+    unless (null holdInits && null dynInits && null mergeInits) $
+      error "checkNoInitPending: a root event search started while an init was pending"
 
 --------------------------------------------------------------------------------
 -- Height algo
@@ -2557,6 +3002,7 @@ invalidateOwnHeight heightRef notify = do
   oldHeight <- readIORef heightRef
   case oldHeight of
     InvalidHeight -> pure ()
+    DeadHeight -> when debugFrame $ error "invalidateOwnHeight: a node that has died changes its height"
     ValidHeight -> do
       writeIORef heightRef $! invalidHeight
       notify oldHeight
@@ -2569,6 +3015,7 @@ recalculateOwnHeight heightRef notify calculate = do
   oldHeight <- readIORef heightRef
   case oldHeight of
     ValidHeight -> pure ()
+    DeadHeight -> when debugFrame $ error "recalculateOwnHeight: a node that has died changes its height"
     InvalidHeight ->
       calculate >>= \case
         InvalidHeight -> pure ()
@@ -2576,32 +3023,23 @@ recalculateOwnHeight heightRef notify calculate = do
           traceInvalidateHeight $ "recalculateOwnHeight: height: " <> show newHeight
           writeIORef heightRef $! newHeight
           notify newHeight
+        DeadHeight -> error "recalculateOwnHeight: the new height is DeadHeight"
 
--- | Requests a height recalculation at the end of the current frame.
---
--- Call this from the node that invalidated its own height. Every invalidation
--- requires exactly one recalculation. Otherwise the height bags of the
--- subscribers stay one entry short and never complete again.
-{-# INLINE deferRecalculateHeight #-}
-deferRecalculateHeight :: forall x. HasSpiderTimeline x => SomeRecalculateHeight x -> IO ()
-deferRecalculateHeight recalculate = modifyIORef' (eventEnvPendingRecalculations (spiderEventEnv @x)) (recalculate :)
+{-# INLINE changeHeightToDead #-}
+changeHeightToDead :: forall x. HasSpiderTimeline x => EventNode x -> (Height -> IO ()) -> IO ()
+changeHeightToDead node notifyParentDied = do
+  let heightRef = eventNodeHeightRef node
+  heightBeforeDeath <- readIORef heightRef
+  when debugFrame $ case heightBeforeDeath of
+    ValidHeight -> pure ()
+    _ -> error $ "changeHeightToDead: the height is not valid: " <> show heightBeforeDeath
+  writeIORef heightRef DeadHeight
+  notifyParentDied heightBeforeDeath
+  leaveReachabilityForestAndQueueChildren (rootEventSearchState @x) node
 
-runPendingRecalculations :: EventEnv x -> IO ()
-runPendingRecalculations env = go
-  where
-    go =
-      readIORef (eventEnvPendingRecalculations env) >>= \case
-        [] -> pure ()
-        pending -> do
-          writeIORef (eventEnvPendingRecalculations env) []
-          forM_ pending $ \(SomeRecalculateHeight recalculate) -> recalculate
-          go
-
-invalidateCoincidenceHeight :: forall x a. HasSpiderTimeline x => CoincidenceSubscribed x a -> IO ()
+invalidateCoincidenceHeight :: CoincidenceSubscribed x a -> IO ()
 invalidateCoincidenceHeight subscribed =
-  invalidateOwnHeight (coincidenceSubscribedHeight subscribed) $ \oldHeight -> do
-    deferRecalculateHeight @x $ SomeRecalculateHeight $ recalculateCoincidenceHeight subscribed
-    invalidateCoincidenceSubscribers subscribed oldHeight
+  invalidateOwnHeight (coincidenceSubscribedHeight subscribed) (invalidateCoincidenceSubscribers subscribed)
 
 {-# INLINE invalidateCoincidenceSubscribers #-}
 invalidateCoincidenceSubscribers :: CoincidenceSubscribed x a -> Height -> IO ()
@@ -2620,8 +3058,7 @@ calculateCoincidenceHeight subscribed = do
   outerHeight <-
     readIORef (coincidenceSubscribedOuterParent subscribed) >>= \case
       Just outerSubscription -> eventSubscriptionHeight outerSubscription
-      -- Can't happen: runFrame skips unsubscribed coincidences.
-      Nothing -> error "coincidence: the height of an unsubscribed coincidence changes"
+      Nothing -> error "coincidence: the height of a coincidence that has died or unsubscribed changes"
   innerHeight <- maybe (return zeroHeight) getEventNodeHeight =<< readIORef (coincidenceSubscribedInnerParent subscribed)
   pure $ coincidenceHeight outerHeight innerHeight
 
@@ -2793,18 +3230,43 @@ instance HasSpiderTimeline x => Reflex.Class.MonadHold (SpiderTimeline x) (Refle
   {-# INLINEABLE now #-}
   now = Reflex.Spider.Internal.ReadPhase Reflex.Class.now
 
+--------------------------------------------------------------------------------
+-- Host integration
+--------------------------------------------------------------------------------
+
+-- | Nothing when the event has died.
+{-# INLINE subscribeSpiderEvent #-}
+subscribeSpiderEvent :: forall x a. HasSpiderTimeline x => IO () -> R.Event (SpiderTimeline x) a -> EventM x (Maybe (SpiderEventHandle x a))
+subscribeSpiderEvent onEnd e = do
+  val <- liftIO $ newIORef Nothing
+  onEndCallbackRef <- liftIO $ newIORef $ Just onEnd
+  subscriptionRef <- liftIO $ newIORef Nothing
+  let recordOccurrence = setOccurrence "subscribeEvent" val
+      queueOnEndCallback f = modifyIORef' (eventEnvOnEndCallbacks (spiderEventEnv @x)) (f :)
+      onParentDeath = do
+        writeIORef subscriptionRef Nothing
+        atomicModifyIORef' onEndCallbackRef (Nothing,) >>= traverse_ queueOnEndCallback
+  subscribeAndRead (unSpiderEvent e) (terminalSubscriber onParentDeath recordOccurrence) >>= \case
+    EventDead -> pure Nothing
+    SubscribeResult subscription occ -> do
+      for_ occ recordOccurrence
+      liftIO $ writeIORef subscriptionRef $ Just subscription
+      pure
+        $ Just
+        $ SpiderEventHandle
+          { spiderEventHandleSubscription = subscriptionRef
+          , spiderEventHandleValue = val
+          }
+
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadSubscribeEvent (SpiderTimeline x) (SpiderHostFrame x) where
+  {-# INLINEABLE subscribeEventUntilEnd #-}
+  subscribeEventUntilEnd onEnd e = SpiderHostFrame $ subscribeSpiderEvent onEnd e
   {-# INLINEABLE subscribeEvent #-}
-  subscribeEvent e = SpiderHostFrame $ do
-    val <- liftIO $ newIORef Nothing
-    let recordOccurrence = setOccurrence "subscribeEvent" val
-    SubscribeResult subscription occ <- subscribeAndRead (unSpiderEvent e) $ terminalSubscriber recordOccurrence
-    forM_ occ recordOccurrence
-    return $
-      SpiderEventHandle
-        { spiderEventHandleSubscription = subscription
-        , spiderEventHandleValue = val
-        }
+  subscribeEvent e =
+    SpiderHostFrame $
+      subscribeSpiderEvent (pure ()) e >>= \case
+        Just eventHandle -> pure eventHandle
+        Nothing -> liftIO $ SpiderEventHandle <$> newIORef Nothing <*> newIORef Nothing
 
 instance HasSpiderTimeline x => Reflex.Host.Class.ReflexHost (SpiderTimeline x) where
   {-# SPECIALIZE instance Reflex.Host.Class.ReflexHost (SpiderTimeline Global) #-}
@@ -2820,20 +3282,22 @@ instance HasSpiderTimeline x => Reflex.Host.Class.MonadReadEvent (SpiderTimeline
     return result
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexCreateTrigger (SpiderTimeline x) (SpiderHost x) where
-  newEventWithTrigger f = SpiderHost $ do
-    (e, trigger) <- newEventWithTriggerIO f
-    return (SpiderEvent e, trigger)
+  newEventWithTrigger = Reflex.Host.Class.newLazyEventWithTrigger $ \_ -> pure (pure ())
+  newLazyEventWithTrigger f = SpiderHost $ do
+    (e, trigger, retire) <- newEventWithTriggerIO f
+    return (SpiderEvent e, trigger, retire)
   newFanEventWithTrigger f = SpiderHost $ do
-    (es, triggers) <- newFanEventWithTriggerIO f
-    return (Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es, triggers)
+    (es, triggers, retire) <- newFanEventWithTriggerIO f
+    return (Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es, triggers, retire)
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexCreateTrigger (SpiderTimeline x) (SpiderHostFrame x) where
-  newEventWithTrigger f = SpiderHostFrame $ EventM $ liftIO $ do
-    (e, trigger) <- newEventWithTriggerIO f
-    return (SpiderEvent e, trigger)
+  newEventWithTrigger = Reflex.Host.Class.newLazyEventWithTrigger $ \_ -> pure (pure ())
+  newLazyEventWithTrigger f = SpiderHostFrame $ EventM $ liftIO $ do
+    (e, trigger, retire) <- newEventWithTriggerIO f
+    return (SpiderEvent e, trigger, retire)
   newFanEventWithTrigger f = SpiderHostFrame $ EventM $ liftIO $ do
-    (es, triggers) <- newFanEventWithTriggerIO f
-    return (Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es, triggers)
+    (es, triggers, retire) <- newFanEventWithTriggerIO f
+    return (Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es, triggers, retire)
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexHost (SpiderTimeline x) (SpiderHost x) where
   {-# SPECIALIZE instance Reflex.Host.Class.MonadReflexHost (SpiderTimeline Global) (SpiderHost Global) #-}
@@ -2959,7 +3423,7 @@ data RootTrigger x a
   = forall k. GCompare k => RootTrigger !(IORef (DMap k Identity)) !(IORef (DMap k (RootKey x))) !(k a)
 
 data SpiderEventHandle x a = SpiderEventHandle
-  { spiderEventHandleSubscription :: EventSubscription x
+  { spiderEventHandleSubscription :: IORef (Maybe (EventSubscription x))
   , spiderEventHandleValue :: IORef (Maybe a)
   }
 
@@ -3013,27 +3477,50 @@ instance Monad (SpiderHostFrame x) where
   fail s = SpiderHostFrame $ fail s
 #endif
 
-newEventWithTriggerIO :: forall x a. HasSpiderTimeline x => (RootTrigger x a -> IO (IO ())) -> IO (Event x a, RootTrigger x a)
+-- | A root event with one key, its trigger, and the action that retires it.
+newEventWithTriggerIO :: forall x a. HasSpiderTimeline x => (RootTrigger x a -> IO (IO ())) -> IO (Event x a, RootTrigger x a, IO ())
 newEventWithTriggerIO f = do
-  (es, triggers) <- newFanEventWithTriggerIO $ \Refl -> f
-  return (select es Refl, Reflex.Host.Class.selectTrigger triggers Refl)
+  (es, triggers, retire) <- newFanEventWithTriggerIO $ \Refl -> f
+  return (select es Refl, Reflex.Host.Class.selectTrigger triggers Refl, retire)
 
 newFanEventWithTriggerIO
-  :: (HasSpiderTimeline x, GCompare k)
+  :: forall x k
+   . (HasSpiderTimeline x, GCompare k)
   => (forall a. k a -> RootTrigger x a -> IO (IO ()))
-  -> IO (EventSelector x k, Reflex.Host.Class.TriggerSelector (SpiderTimeline x) k)
+  -> IO (EventSelector x k, Reflex.Host.Class.TriggerSelector (SpiderTimeline x) k, IO ())
 newFanEventWithTriggerIO f = do
   occRef <- newIORef DMap.empty
   subscribedRef <- newIORef DMap.empty
-  node <- mkEventNode zeroHeight (pure []) (return ["root"])
+  initRef <- newIORef $ RootInit f
+  node <-
+    newEventNode zeroHeight RootNode (return ["root"])
+  let retire = do
+        -- The host can call the retire action more than once.
+        let retireRoot = unlessDead (eventNodeHeightRef node) () $ do
+              rootKeys <- readIORef subscribedRef
+              subscribedKeys <-
+                DMap.foldrWithKey
+                  ( \_ rootKey rest ->
+                      deRefWeak (rootKeySubscribed rootKey) >>= \case
+                        Just subscribed -> (Some subscribed :) <$> rest
+                        Nothing -> rest
+                  )
+                  (pure [])
+                  rootKeys
+              changeHeightToDead node $ \heightBeforeDeath ->
+                forM_ subscribedKeys $ \(Some subscribed) ->
+                  subscriberParentDied (bagSubscriber $ rootSubscribedSubscribers subscribed) heightBeforeDeath
+              DMap.foldrWithKey (\k rootKey rest -> runRootKeyTeardown subscribedRef k (rootKeyTeardown rootKey) >> rest) (pure ()) rootKeys
+              writeIORef initRef retiredRootInit
+        atomicModifyIORef' (eventEnvQueuedRootRetirements (spiderEventEnv @x)) $ (,()) . (retireRoot :)
   let !r =
         Root
           { rootOccurrence = occRef
           , rootSubscribed = subscribedRef
-          , rootInit = f
+          , rootInit = initRef
           , rootNode = node
           }
-  return (EventSelector $ \k -> eventRoot k r, Reflex.Host.Class.TriggerSelector $ RootTrigger occRef subscribedRef)
+  return (EventSelector $ \k -> eventRoot k r, Reflex.Host.Class.TriggerSelector $ RootTrigger occRef subscribedRef, retire)
 
 newtype ReadPhase x a = ReadPhase (EventM x a) deriving (Applicative, Functor, Monad, MonadFix)
 
@@ -3058,3 +3545,522 @@ instance MonadAtomicRef (SpiderHostFrame x) where
 instance PrimMonad (SpiderHostFrame x) where
   type PrimState (SpiderHostFrame x) = PrimState IO
   primitive = SpiderHostFrame . EventM . primitive
+
+-- | Read a behavior, and return whether the behavior is known to be constant
+-- after and including this moment.
+sampleIsConstant :: forall x a. HasSpiderTimeline x => Behavior x a -> EventM x (a, Bool)
+sampleIsConstant b = do
+  valueRef <- liftIO $ newIORef Nothing
+  nid <- liftIO newNodeId
+  let trackingPull = Pull {pullValue = valueRef, pullCompute = readBehaviorTracked b, pullNodeId = nid}
+  a <- readBehaviorUntracked (behaviorPull trackingPull)
+  constant <-
+    liftIO (readIORef valueRef) >>= \case
+      Just subscribed ->
+        liftIO $ do
+          checkNoInitPending $ spiderEventEnv @x
+          let env = rootEventSearchState @x
+          readSetRef <- newIORef $ pullSubscribedParents subscribed
+          isNothing <$> withUnreachableVertexCache env (searchForRootEvent env (`searchReadSet` readSetRef))
+      Nothing -> pure False
+  pure (a, constant)
+
+--------------------------------------------------------------------------------
+-- Find out which events reach a live root event
+--------------------------------------------------------------------------------
+-- I.e. which events can still occur?
+--
+-- A root event occurs on its own. Any other event node occurs only when one of
+-- its current parents occurs, and its parent-change parents can give it new
+-- current parents (see Note [Parent-change parents]).
+--
+-- A node normally dies when all its current parents have died
+-- ('changeHeightToDead'), which is a fact propagated from parent to child
+-- starting from some known death.
+--
+-- Unfortunately, that doesn't work in the presence of cycles. Cycles occur with
+-- event kinds that can have more than one parent (switches and merges). So each
+-- switch or merge that has no current parents left but may still get new ones
+-- is a "candidate" for root search ('needsRootEventSearch'), and
+-- 'markUnreachableNodesDead' marks a candidate dead once no root event reaches
+-- it.
+--
+-- To find out whether a root event reaches a node, a root event search does a
+-- depth-first search through the parents of the node. It keeps the path that
+-- it found in the "reachability forest", which is maintained in the nodes.
+--
+-- Event nodes form a graph, but we keep track of a *tree* of arbitrary paths to
+-- roots, rather than the whole graph. Thus a node is only a member of a single
+-- "reachability tree", and there can be multiple disjoint trees forming the
+-- "reachability forest".
+
+-- A node's reachability tree parent is the parent that a root event reaches it
+-- through. A tree's reachability tree root is normally a root event. We only
+-- search again for a root from a certain node when its reachability tree parent
+-- dies or stops being its parent (e.g. due to switching). A node searching for
+-- a root stops at a node whose reachability tree root is a root event, and the
+-- searching node has its reachability path connected to the first node found
+-- that is known to reach a root event.
+
+-- | Whether a node is in the reachability forest. The node's preorder number
+-- stays when the membership changes, because a node on the search stack needs
+-- it. A root event doesn't get a number, since 'searchForRootEvent' returns at
+-- a root event.
+data ReachabilityForestMembership x
+  = NotInReachabilityForest {-# UNPACK #-} !PreorderNumber
+  | RootEventNotInReachabilityForest
+  | InReachabilityForest {-# UNPACK #-} !(ReachabilityForestEntry x)
+
+membershipPreorderNumber :: ReachabilityForestMembership x -> PreorderNumber
+membershipPreorderNumber = \case
+  NotInReachabilityForest number -> number
+  RootEventNotInReachabilityForest -> unnumbered
+  InReachabilityForest entry -> entryPreorderNumber entry
+
+setMembershipPreorderNumber :: PreorderNumber -> ReachabilityForestMembership x -> ReachabilityForestMembership x
+setMembershipPreorderNumber number = \case
+  NotInReachabilityForest _ -> NotInReachabilityForest number
+  RootEventNotInReachabilityForest -> error "setMembershipPreorderNumber: a root event has no preorder number"
+  InReachabilityForest entry -> InReachabilityForest entry {entryPreorderNumber = number}
+
+-- | The node's reachability tree parent, and its reachability tree children,
+-- which need a relink when the node stops leading to a root event
+-- ('leaveReachabilityForestAndQueueChildren').
+data ReachabilityForestEntry x = ReachabilityForestEntry
+  { entryPreorderNumber :: {-# UNPACK #-} !PreorderNumber
+  , entryReachabilityTreeParent :: !(ReachabilityTreeParent x)
+  , entryReachabilityTreeChildren :: !(IORef (ReachabilityTreeChildren x))
+  , entryNodeWeak :: !(Weak (EventNode x))
+  -- ^ The weak pointer in this node's entry among its reachability tree
+  -- parent's children, kept so that a relink doesn't make a new one.
+  , entryLinkCutNode :: !(LinkCutNode (IORef (ReachabilityForestMembership x)))
+  -- ^ The node's place in a link-cut tree of the reachability forest, so that
+  -- 'reachabilityTreeRootIsRootEvent' finds the reachability tree root in
+  -- amortized O(log n) time instead of walking the reachability tree path. Its
+  -- value is the node's membership.
+  }
+
+-- | A node's children in the reachability forest. A child deletes its entry
+-- when it leaves its reachability tree parent ('leaveReachabilityTreeParent').
+-- A collected child can't, so 'addReachabilityTreeChild' prunes the entries of
+-- collected nodes once the map has had as many inserts as it had entries after
+-- the last prune. As with a dynamic array's doubling, an insert costs
+-- amortized O(1).
+data ReachabilityTreeChildren x = ReachabilityTreeChildren
+  { childEntries :: !(IntMap (ReachabilityTreeChild x))
+  -- ^ Keyed by 'ReachabilityTreeChildKey'.
+  , childInsertsSincePrune :: {-# UNPACK #-} !Int
+  , childCountAfterPrune :: {-# UNPACK #-} !Int
+  }
+
+-- | The key of a node's entry among its reachability tree parent's children.
+-- All keys come from 'rootEventSearchLastReachabilityTreeChildKey', so they are
+-- unique across parents.
+newtype ReachabilityTreeChildKey = ReachabilityTreeChildKey Int
+  deriving (Enum)
+
+-- | The weak pointer lets 'leaveReachabilityForestAndQueueChildren' queue the
+-- child without its reachability tree parent keeping it alive. The membership
+-- lets a prune cut a collected child from the reachability forest.
+data ReachabilityTreeChild x = ReachabilityTreeChild !(Weak (EventNode x)) !(IORef (ReachabilityForestMembership x))
+
+data ReachabilityTreeParent x
+  = -- | The node is a root event, and the reachability tree root of its tree.
+    NodeIsRootEvent
+  | -- | The key of the node's entry among its reachability tree parent's
+    -- children, and the reachability tree parent's membership.
+    ReachabilityTreeParent {-# UNPACK #-} !ReachabilityTreeChildKey !(IORef (ReachabilityForestMembership x))
+  | -- | The node dropped its reachability tree parent and is in
+    -- 'rootEventSearchNodesToRelink', until 'markUnreachableNodesDead' finds a new
+    -- reachability tree parent or takes the node out of the reachability
+    -- forest. Until then it is the reachability tree root of its tree.
+    ReachabilityTreeParentLost
+
+-- | A weak pointer to the node for its entry among its reachability tree
+-- parent's children ('ReachabilityTreeChild'). It is keyed on the height ref's
+-- 'MutVar#' rather than its box, because the box doesn't exist once the ref is
+-- unpacked into the node.
+eventNodeWeakPointer :: EventNode x -> IO (Weak (EventNode x))
+eventNodeWeakPointer node@EventNode {eventNodeHeightRef = IORef (STRef key)} = IO $ \state -> case mkWeakNoFinalizer# key node state of
+  (# state', weak #) -> (# state', Weak weak #)
+
+newReachabilityTreeChildKey :: RootEventSearchState x -> IO ReachabilityTreeChildKey
+newReachabilityTreeChildKey env = do
+  key <- succ <$> readIORef (rootEventSearchLastReachabilityTreeChildKey env)
+  writeIORef (rootEventSearchLastReachabilityTreeChildKey env) key
+  pure key
+
+-- | The path from one of the start nodes to a root event or to a node whose
+-- reachability tree root is a root event, start node first, or Nothing when no
+-- root event reaches them, as for a cycle that no root event reaches. The
+-- search goes through nodes in the reachability forest whose reachability tree
+-- root isn't a root event, so a relink never stops on a path through itself.
+{-# INLINE searchForRootEvent #-}
+searchForRootEvent :: HasSpiderTimeline x => RootEventSearchState x -> ((EventNode x -> IO Bool) -> IO Bool) -> IO (Maybe (NonEmpty (EventNode x)))
+searchForRootEvent env searchStart = do
+  startSearch env
+  -- Failed visits never write @pathRef@: the visit that finds the end of the
+  -- path writes it, and the visits on the path add their node as the recursion
+  -- returns.
+  pathRef <- newIORef Nothing
+  let visit node = do
+        membership <- readIORef $ eventNodeMembership node
+        wasVisited <- checkVisitedAndLowerLowLink env $ membershipPreorderNumber membership
+        if wasVisited
+          then pure False
+          else unlessDead (eventNodeHeightRef node) False $ do
+            endsAtRootEvent <- case membership of
+              InReachabilityForest entry -> reachabilityTreeRootIsRootEvent entry
+              RootEventNotInReachabilityForest -> pure True
+              NotInReachabilityForest _ -> pure False
+            if endsAtRootEvent
+              then True <$ writeIORef pathRef (Just (node :| []))
+              else numberVertexAndSearchParents env $ \number -> do
+                modifyIORef' (eventNodeMembership node) $ setMembershipPreorderNumber number
+                foundRootEvent <- anyParent node visit
+                when foundRootEvent $ modifyIORef' pathRef $ fmap $ NonEmpty.cons node
+                pure foundRootEvent
+  searchStart visit *> readIORef pathRef
+
+startSearch :: RootEventSearchState x -> IO ()
+startSearch env = do
+  writeIORef (rootEventSearchPreorderNumberBeforeRunningSearch env) =<< readIORef (rootEventSearchHighestPreorderNumber env)
+  writeIORef (rootEventSearchLowLinkOfVertexBeingVisited env) maxBound
+
+-- | The number that a root event search gives a vertex (an event node or a read
+-- set) when it visits it, so that it only goes through each vertex once. The
+-- numbers keep increasing across searches, so a number after
+-- 'rootEventSearchPreorderNumberBeforeRunningSearch' means that the running
+-- search visited the vertex.
+newtype PreorderNumber = PreorderNumber Int
+  deriving (Bounded, Enum, Eq, Ord)
+
+-- | The number of an unvisited vertex.
+unnumbered :: PreorderNumber
+unnumbered = PreorderNumber 0
+
+-- | Whether the running search visited the vertex, or an earlier one put it in
+-- the unreachable vertex cache. A vertex that the running search visited is on
+-- Tarjan's stack ('numberVertexAndSearchParents'), so the low link takes its
+-- number.
+{-# INLINE checkVisitedAndLowerLowLink #-}
+checkVisitedAndLowerLowLink :: RootEventSearchState x -> PreorderNumber -> IO Bool
+checkVisitedAndLowerLowLink env number = do
+  unreachableVertexCache <- readIORef $ rootEventSearchUnreachableVertexCache env
+  if inPreorderNumberIntervals number unreachableVertexCache
+    then pure True
+    else do
+      preorderNumberBeforeRunningSearch <- readIORef (rootEventSearchPreorderNumberBeforeRunningSearch env)
+      if number > preorderNumberBeforeRunningSearch
+        then do
+          lowLink <- readIORef (rootEventSearchLowLinkOfVertexBeingVisited env)
+          when (number < lowLink) $ writeIORef (rootEventSearchLowLinkOfVertexBeingVisited env) number
+          pure True
+        else pure False
+
+-- | Disjoint intervals of preorder numbers. The keys/values are the first/last
+-- numbers of the intervals.
+newtype PreorderNumberIntervals = PreorderNumberIntervals (IntMap Int)
+
+noPreorderNumberIntervals :: PreorderNumberIntervals
+noPreorderNumberIntervals = PreorderNumberIntervals IntMap.empty
+
+nullPreorderNumberIntervals :: PreorderNumberIntervals -> Bool
+nullPreorderNumberIntervals (PreorderNumberIntervals intervals) = IntMap.null intervals
+
+-- | Adds the interval from @first@ to @lastNumber@, which must contain every
+-- interval that starts after @first@.
+addPreorderNumberInterval :: PreorderNumber -> PreorderNumber -> PreorderNumberIntervals -> PreorderNumberIntervals
+addPreorderNumberInterval (PreorderNumber first) (PreorderNumber lastNumber) (PreorderNumberIntervals intervals) =
+  PreorderNumberIntervals $ IntMap.insert first lastNumber $ fst $ IntMap.split first intervals
+
+inPreorderNumberIntervals :: PreorderNumber -> PreorderNumberIntervals -> Bool
+inPreorderNumberIntervals (PreorderNumber number) (PreorderNumberIntervals intervals) =
+  not (IntMap.null intervals) && case IntMap.lookupLE number intervals of
+    Just (_, lastNumberOfInterval) -> number <= lastNumberOfInterval
+    Nothing -> False
+
+-- | The visit step of Tarjan's strongly connected components algorithm, with
+-- the preorder number as the index. When @storeNumberAndSearchParents@ finds
+-- no root event and the vertex is the root of its component, the vertex and
+-- every vertex visited after it go into the unreachable vertex cache. A vertex
+-- with an older low link stays out, since it may only have failed because a
+-- vertex on the stack isn't finished yet.
+numberVertexAndSearchParents :: RootEventSearchState x -> (PreorderNumber -> IO Bool) -> IO Bool
+numberVertexAndSearchParents env storeNumberAndSearchParents = do
+  number <- succ <$> readIORef (rootEventSearchHighestPreorderNumber env)
+  writeIORef (rootEventSearchHighestPreorderNumber env) number
+  enclosingLowLink <- readIORef (rootEventSearchLowLinkOfVertexBeingVisited env)
+  writeIORef (rootEventSearchLowLinkOfVertexBeingVisited env) number
+  foundRootEvent <- storeNumberAndSearchParents number
+  -- Once a root event is found, the low links no longer matter.
+  unless foundRootEvent $ do
+    lowLink <- readIORef (rootEventSearchLowLinkOfVertexBeingVisited env)
+    when (lowLink == number) $ do
+      lastNumber <- readIORef (rootEventSearchHighestPreorderNumber env)
+      modifyIORef' (rootEventSearchUnreachableVertexCache env) $ addPreorderNumberInterval number lastNumber
+    writeIORef (rootEventSearchLowLinkOfVertexBeingVisited env) $ min enclosingLowLink lowLink
+  pure foundRootEvent
+
+-- | Whether the reachability tree root of a node is a root event. It isn't
+-- when the node, or a node on its reachability tree path, waits for a relink.
+reachabilityTreeRootIsRootEvent :: ReachabilityForestEntry x -> IO Bool
+reachabilityTreeRootIsRootEvent entry = case entryReachabilityTreeParent entry of
+  NodeIsRootEvent -> pure True
+  ReachabilityTreeParentLost -> pure False
+  ReachabilityTreeParent _ _ -> do
+    reachabilityTreeRoot <- findRoot $ entryLinkCutNode entry
+    readIORef (linkCutValue reachabilityTreeRoot) >>= \case
+      InReachabilityForest reachabilityTreeRootEntry
+        | NodeIsRootEvent <- entryReachabilityTreeParent reachabilityTreeRootEntry -> pure True
+      _ -> pure False
+
+-- | Runs an action whose root event searches cache the vertices they find
+-- unreachable ('numberVertexAndSearchParents'), so later searches in the
+-- action skip them. The cache stays valid because nothing adds parents to a
+-- node during the action. Calls don't nest.
+{-# INLINE withUnreachableVertexCache #-}
+withUnreachableVertexCache :: RootEventSearchState x -> IO a -> IO a
+withUnreachableVertexCache env action =
+  action <* writeIORef (rootEventSearchUnreachableVertexCache env) noPreorderNumberIntervals
+
+-- | Adds the path of a root event search to the reachability forest, each node
+-- as the reachability tree child of the next. The search went through every
+-- node but the last, so none of them is on the reachability tree path of a
+-- later node, and linking them from the end makes no cycle.
+-- @childFromPreviousNode@ is the entry of the node before the first node of the
+-- list, and its key.
+addPathToReachabilityForest :: RootEventSearchState x -> Maybe (ReachabilityTreeChildKey, ReachabilityTreeChild x) -> NonEmpty (EventNode x) -> IO ()
+addPathToReachabilityForest env childFromPreviousNode (node :| rest) = do
+  let membershipRef = eventNodeMembership node
+      register entry = do
+        writeIORef membershipRef $! InReachabilityForest entry
+        for_ childFromPreviousNode $ uncurry $ addReachabilityTreeChild entry
+  membership <- readIORef membershipRef
+  case rest of
+    -- The root event search stopped here: at a node whose reachability tree
+    -- root is a root event, or at a root event.
+    [] -> case membership of
+      InReachabilityForest entry -> register entry
+      RootEventNotInReachabilityForest -> register =<< newReachabilityForestEntry node unnumbered NodeIsRootEvent
+      NotInReachabilityForest _ -> error "addPathToReachabilityForest: the path ends at a node that is not a root event and not in the reachability forest"
+    nextNode : nodesAfterNextNode -> do
+      key <- newReachabilityTreeChildKey env
+      let reachabilityTreeParentMembershipRef = eventNodeMembership nextNode
+          reachabilityTreeParent = ReachabilityTreeParent key reachabilityTreeParentMembershipRef
+      entry <- case membership of
+        NotInReachabilityForest number -> newReachabilityForestEntry node number reachabilityTreeParent
+        -- A relink starts at this node, or goes through it.
+        InReachabilityForest entry -> do
+          leaveReachabilityTreeParent entry
+          pure entry {entryReachabilityTreeParent = reachabilityTreeParent}
+        RootEventNotInReachabilityForest -> error "addPathToReachabilityForest: the path goes through a root event"
+      addPathToReachabilityForest env (Just (key, ReachabilityTreeChild (entryNodeWeak entry) membershipRef)) (nextNode :| nodesAfterNextNode)
+      readIORef reachabilityTreeParentMembershipRef >>= \case
+        InReachabilityForest reachabilityTreeParentEntry -> link (entryLinkCutNode entry) (entryLinkCutNode reachabilityTreeParentEntry)
+        _ -> error "addPathToReachabilityForest: the reachability tree parent is not in the reachability forest"
+      register entry
+
+newReachabilityForestEntry :: EventNode x -> PreorderNumber -> ReachabilityTreeParent x -> IO (ReachabilityForestEntry x)
+newReachabilityForestEntry node number reachabilityTreeParent =
+  ReachabilityForestEntry number reachabilityTreeParent
+    <$> newIORef (ReachabilityTreeChildren IntMap.empty 0 0)
+    <*> eventNodeWeakPointer node
+    <*> newLinkCutNode (eventNodeMembership node)
+
+-- | Cuts the node from its reachability tree parent, and deletes its entry
+-- among the parent's children.
+leaveReachabilityTreeParent :: ReachabilityForestEntry x -> IO ()
+leaveReachabilityTreeParent entry = case entryReachabilityTreeParent entry of
+  ReachabilityTreeParent (ReachabilityTreeChildKey key) parentRef -> do
+    cut $ entryLinkCutNode entry
+    readIORef parentRef >>= \case
+      InReachabilityForest reachabilityTreeParentEntry -> modifyIORef' (entryReachabilityTreeChildren reachabilityTreeParentEntry) $ \children ->
+        children {childEntries = IntMap.delete key $ childEntries children}
+      _ -> error "leaveReachabilityTreeParent: the reachability tree parent is not in the reachability forest"
+  _ -> pure ()
+
+-- | Call it when the node has no live reachability tree children.
+leaveReachabilityForest :: IORef (ReachabilityForestMembership x) -> ReachabilityForestEntry x -> IO ()
+leaveReachabilityForest membershipRef entry = do
+  leaveReachabilityTreeParent entry
+  writeIORef membershipRef $! case entryReachabilityTreeParent entry of
+    NodeIsRootEvent -> RootEventNotInReachabilityForest
+    _ -> NotInReachabilityForest $ entryPreorderNumber entry
+
+addReachabilityTreeChild :: ReachabilityForestEntry x -> ReachabilityTreeChildKey -> ReachabilityTreeChild x -> IO ()
+addReachabilityTreeChild entry (ReachabilityTreeChildKey key) child = do
+  children <- readIORef $ entryReachabilityTreeChildren entry
+  when (childInsertsSincePrune children >= childCountAfterPrune children) $
+    pruneCollectedReachabilityTreeChildren entry
+  modifyIORef' (entryReachabilityTreeChildren entry) $ \(ReachabilityTreeChildren entries inserts count) ->
+    ReachabilityTreeChildren (IntMap.insert key child entries) (succ inserts) count
+
+-- | Takes the collected children out of the reachability forest, which
+-- deletes their entries.
+pruneCollectedReachabilityTreeChildren :: ReachabilityForestEntry x -> IO ()
+pruneCollectedReachabilityTreeChildren entry = do
+  ReachabilityTreeChildren entries _ _ <- readIORef $ entryReachabilityTreeChildren entry
+  for_ entries $ \(ReachabilityTreeChild weak reachabilityTreeChildMembershipRef) ->
+    whenM (isNothing <$> deRefWeak weak) $
+      removeCollectedNodeFromReachabilityForest reachabilityTreeChildMembershipRef
+  modifyIORef' (entryReachabilityTreeChildren entry) $ \(ReachabilityTreeChildren remaining _ _) ->
+    ReachabilityTreeChildren remaining 0 (IntMap.size remaining)
+
+removeCollectedNodeFromReachabilityForest :: IORef (ReachabilityForestMembership x) -> IO ()
+removeCollectedNodeFromReachabilityForest membershipRef =
+  readIORef membershipRef >>= \case
+    InReachabilityForest entry -> leaveReachabilityForest membershipRef entry
+    _ -> pure ()
+
+hasLiveReachabilityTreeChild :: ReachabilityForestEntry x -> IO Bool
+hasLiveReachabilityTreeChild entry = do
+  ReachabilityTreeChildren entries _ _ <- readIORef $ entryReachabilityTreeChildren entry
+  IntMap.foldr (\(ReachabilityTreeChild weak _) rest -> (isJust <$> deRefWeak weak) ||^ rest) (pure False) entries
+
+-- | Takes a dead node out of the reachability forest. Its reachability tree
+-- children lose their reachability tree path, so they search again in
+-- 'markUnreachableNodesDead'.
+leaveReachabilityForestAndQueueChildren :: RootEventSearchState x -> EventNode x -> IO ()
+leaveReachabilityForestAndQueueChildren env node =
+  readIORef membershipRef >>= \case
+    InReachabilityForest entry -> do
+      ReachabilityTreeChildren entries _ _ <- readIORef $ entryReachabilityTreeChildren entry
+      for_ entries $ \(ReachabilityTreeChild weak reachabilityTreeChildMembershipRef) ->
+        deRefWeak weak >>= \case
+          Just childNode -> dropReachabilityTreeParent env childNode
+          Nothing -> removeCollectedNodeFromReachabilityForest reachabilityTreeChildMembershipRef
+      leaveReachabilityForest membershipRef entry
+    _ -> pure ()
+  where
+    membershipRef = eventNodeMembership node
+
+-- | Cuts a node from its reachability tree parent and queues it, so that
+-- 'markUnreachableNodesDead' looks for another path from the node to a root
+-- event. The node keeps its reachability tree children.
+dropReachabilityTreeParent :: RootEventSearchState x -> EventNode x -> IO ()
+dropReachabilityTreeParent env node =
+  readIORef (eventNodeMembership node) >>= \case
+    InReachabilityForest entry -> case entryReachabilityTreeParent entry of
+      ReachabilityTreeParentLost -> pure ()
+      _ -> do
+        leaveReachabilityTreeParent entry
+        writeIORef (eventNodeMembership node) $!
+          InReachabilityForest entry {entryReachabilityTreeParent = ReachabilityTreeParentLost}
+        modifyIORef' (rootEventSearchNodesToRelink env) (node :)
+    _ -> pure ()
+
+-- | 'changeHeightToDead' already dropped the node's reachability tree parent if
+-- it died.
+parentsDied :: forall x. HasSpiderTimeline x => EventNode x -> IO ()
+parentsDied = queueIfCandidate $ rootEventSearchState @x
+
+parentsRemoved :: forall x. HasSpiderTimeline x => EventNode x -> [EventNode x] -> IO ()
+parentsRemoved node removedParents = do
+  dropReachabilityTreeParentIfLost env node $ \reachabilityTreeParentRef ->
+    pure $ any ((== reachabilityTreeParentRef) . eventNodeMembership) removedParents
+  queueIfCandidate env node
+  where
+    env = rootEventSearchState @x
+
+-- | Call this when a node got new parents in place of others, and the caller
+-- can't list the ones that it lost. A new node reports its first parents this
+-- way, and an unsubscribed node, whose 'anyParent' finds nothing, its
+-- loss of all of them.
+parentsReplaced :: forall x. HasSpiderTimeline x => EventNode x -> IO ()
+parentsReplaced node = do
+  -- 'anyParent' can visit read sets ('searchReadSet'), which needs
+  -- 'startSearch' and 'withUnreachableVertexCache'.
+  dropReachabilityTreeParentIfLost env node $ \reachabilityTreeParentRef -> withUnreachableVertexCache env $ do
+    startSearch env
+    not <$> anyParent node (\parent -> pure $! eventNodeMembership parent == reachabilityTreeParentRef)
+  queueIfCandidate env node
+  where
+    env = rootEventSearchState @x
+
+{-# INLINE dropReachabilityTreeParentIfLost #-}
+dropReachabilityTreeParentIfLost :: RootEventSearchState x -> EventNode x -> (IORef (ReachabilityForestMembership x) -> IO Bool) -> IO ()
+dropReachabilityTreeParentIfLost env node lostReachabilityTreeParent =
+  readIORef (eventNodeMembership node) >>= \case
+    InReachabilityForest entry
+      | ReachabilityTreeParent _ reachabilityTreeParentRef <- entryReachabilityTreeParent entry ->
+          whenM (lostReachabilityTreeParent reachabilityTreeParentRef) $
+            dropReachabilityTreeParent env node
+    _ -> pure ()
+
+-- | Queues a candidate outside the reachability forest for a root event search.
+-- A candidate in the forest doesn't need one: its reachability tree root is a
+-- root event or a queued node, and a failed search from that node queues its
+-- reachability tree children.
+queueIfCandidate :: RootEventSearchState x -> EventNode x -> IO ()
+queueIfCandidate env node =
+  whenM (needsRootEventSearch node) $
+    readIORef (eventNodeMembership node) >>= \case
+      NotInReachabilityForest _ -> modifyIORef' (rootEventSearchNodesToRelink env) (node :)
+      _ -> pure ()
+
+-- | Runs the root event searches that the changes of the graph need, and marks
+-- each candidate that no root event reaches dead. Marking a node dead makes more changes,
+-- so this repeats until none is left. Call it between changes of the graph,
+-- such as at the end of a frame.
+markUnreachableNodesDead :: HasSpiderTimeline x => RootEventSearchState x -> IO ()
+markUnreachableNodesDead env = do
+  nodesToRelink <- readIORef $ rootEventSearchNodesToRelink env
+  unless (null nodesToRelink) $ runQueuedWork env
+
+-- | Not inlined, so that 'markUnreachableNodesDead' doesn't allocate these
+-- closures when nothing is queued.
+{-# NOINLINE [0] runQueuedWork #-}
+{-# SPECIALIZE runQueuedWork :: RootEventSearchState Global -> IO () #-}
+runQueuedWork :: forall x. HasSpiderTimeline x => RootEventSearchState x -> IO ()
+runQueuedWork env = withUnreachableVertexCache env runQueue
+  where
+    runQueue = do
+      nodesToRelink <- readIORef $ rootEventSearchNodesToRelink env
+      unless (null nodesToRelink) $ do
+        writeIORef (rootEventSearchNodesToRelink env) []
+        for_ nodesToRelink relink
+        runQueue
+    -- A node that no root event reaches is marked dead when it is a candidate, and
+    -- otherwise leaves the reachability forest.
+    relink :: EventNode x -> IO ()
+    relink node =
+      readIORef (eventNodeMembership node) >>= \case
+        -- The node was queued by 'queueIfCandidate', or a prune took the node
+        -- out of the reachability forest after it dropped its reachability
+        -- tree parent.
+        NotInReachabilityForest _ ->
+          unlessDead (eventNodeHeightRef node) ()
+            $ whenM (needsRootEventSearch node)
+            $ searchFrom True
+        InReachabilityForest entry
+          | ReachabilityTreeParentLost <- entryReachabilityTreeParent entry -> do
+              isCandidate <- needsRootEventSearch node
+              -- A node that isn't a candidate needs a reachability tree path
+              -- only for its reachability tree children.
+              needsPath <- pure isCandidate ||^ hasLiveReachabilityTreeChild entry
+              if needsPath
+                then searchFrom isCandidate
+                else leaveReachabilityForest (eventNodeMembership node) entry
+          -- The relink of another node went through this node and gave it a
+          -- reachability tree parent.
+          | otherwise -> pure ()
+        RootEventNotInReachabilityForest -> pure ()
+      where
+        searchFrom isCandidate =
+          searchForRootEvent env ($ node) >>= \case
+            Just path -> addPathToReachabilityForest env Nothing path
+            Nothing
+              | isCandidate -> markUnreachableNodeDead node
+              | otherwise -> leaveReachabilityForestAndQueueChildren env node
+
+-- | Fails when queued root event searches or relinks are left, or when the
+-- unreachable vertex cache isn't empty outside 'withUnreachableVertexCache'.
+checkNoPendingReachabilityWork :: RootEventSearchState x -> IO ()
+checkNoPendingReachabilityWork env = do
+  nodesToRelink <- readIORef $ rootEventSearchNodesToRelink env
+  unless (null nodesToRelink) $
+    error "checkNoPendingReachabilityWork: nodes wait for a root event search or a relink"
+  unreachableVertexCache <- readIORef $ rootEventSearchUnreachableVertexCache env
+  unless (nullPreorderNumberIntervals unreachableVertexCache) $
+    error "checkNoPendingReachabilityWork: the unreachable vertex cache isn't empty outside withUnreachableVertexCache"

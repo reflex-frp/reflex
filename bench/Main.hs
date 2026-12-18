@@ -55,7 +55,7 @@ micros =
   , bench "newEventWithTrigger" $
       whnfIO . void $
         runSpiderHost $
-          newEventWithTrigger $
+          newLazyEventWithTrigger $
             \trigger -> return () <$ evaluate trigger
   , bench "newEventAndTrigger" $ whnfIO . void $ runSpiderHost newEventAndTrigger
   , withSetupWHNF "subscribeEvent" newEventAndTrigger $ runHostFrame . subscribeEvent . fst
@@ -136,7 +136,7 @@ setupFan
        , EventTrigger Spider Int
        )
 setupFan numKeys = do
-  (selector :: EventSelector (SpiderTimeline Global) (Const2 Int Int), triggers) <-
+  (selector :: EventSelector (SpiderTimeline Global) (Const2 Int Int), triggers, _) <-
     newFanEventWithTrigger $ \_ _ -> pure (pure ())
   (firstKeyHandle, otherKeyHandles) <- runHostFrame $ do
     firstKeyHandle <- subscribeEvent (select selector (Const2 0))

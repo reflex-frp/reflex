@@ -287,7 +287,8 @@ instance MonadAsyncException m => MonadAsyncException (QueryT t q m) where
   mask f = QueryT $ mask $ \unMask -> unQueryT $ f $ QueryT . unMask . unQueryT
 
 instance TriggerEvent t m => TriggerEvent t (QueryT t q m) where
-  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
+  newTriggerableEvent = lift newTriggerableEvent
+  newLazyTriggerableEvent = lift . newLazyTriggerableEvent
 
 instance PerformEvent t m => PerformEvent t (QueryT t q m) where
   type Performable (QueryT t q m) = Performable m
@@ -301,8 +302,9 @@ instance MonadRef m => MonadRef (QueryT t q m) where
   writeRef r = QueryT . writeRef r
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (QueryT t q m) where
-  newEventWithTrigger = QueryT . newEventWithTrigger
   newFanEventWithTrigger a = QueryT . lift $ newFanEventWithTrigger a
+  newLazyEventWithTrigger = QueryT . newLazyEventWithTrigger
+  newEventWithTrigger = QueryT newEventWithTrigger
 
 -- TODO: Monoid and Semigroup can likely be derived once StateT has them.
 instance (Monoid a, Monad m) => Monoid (QueryT t q m a) where

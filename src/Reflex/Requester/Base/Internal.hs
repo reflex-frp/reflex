@@ -393,8 +393,9 @@ instance MonadRef m => MonadRef (RequesterT t request response m) where
   writeRef r = lift . writeRef r
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (RequesterT t request response m) where
-  newEventWithTrigger = lift . newEventWithTrigger
   newFanEventWithTrigger f = lift $ newFanEventWithTrigger f
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  newEventWithTrigger = lift newEventWithTrigger
 
 instance MonadReader r m => MonadReader r (RequesterT t request response m) where
   ask = lift ask

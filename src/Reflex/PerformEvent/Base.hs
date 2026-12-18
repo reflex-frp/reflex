@@ -138,10 +138,12 @@ defaultAdjustIntBase traversePatchWithKey f' dm0 dm' = do
   return (result0, result')
 
 instance ReflexHost t => MonadReflexCreateTrigger t (PerformEventT t m) where
-  {-# INLINEABLE newEventWithTrigger #-}
-  newEventWithTrigger = PerformEventT . lift . newEventWithTrigger
   {-# INLINEABLE newFanEventWithTrigger #-}
   newFanEventWithTrigger f = PerformEventT $ lift $ newFanEventWithTrigger f
+  {-# INLINEABLE newLazyEventWithTrigger #-}
+  newLazyEventWithTrigger = PerformEventT . lift . newLazyEventWithTrigger
+  {-# INLINEABLE newEventWithTrigger #-}
+  newEventWithTrigger = PerformEventT $ lift newEventWithTrigger
 
 -- | Run a 'PerformEventT' action at t₀, then the frames that its
 -- 'performEvent' occurrences cause.

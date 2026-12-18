@@ -97,14 +97,18 @@ instance PerformEvent t m => PerformEvent t (PostBuildT t m) where
   performEvent = lift . performEvent
 
 instance (ReflexHost t, MonadReflexCreateTrigger t m) => MonadReflexCreateTrigger t (PostBuildT t m) where
-  {-# INLINEABLE newEventWithTrigger #-}
-  newEventWithTrigger = PostBuildT . newEventWithTrigger
   {-# INLINEABLE newFanEventWithTrigger #-}
   newFanEventWithTrigger f = PostBuildT $ newFanEventWithTrigger f
+  {-# INLINEABLE newLazyEventWithTrigger #-}
+  newLazyEventWithTrigger = PostBuildT . newLazyEventWithTrigger
+  {-# INLINEABLE newEventWithTrigger #-}
+  newEventWithTrigger = PostBuildT newEventWithTrigger
 
 instance TriggerEvent t m => TriggerEvent t (PostBuildT t m) where
-  {-# INLINEABLE newTriggerEventWithSetup #-}
-  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
+  {-# INLINEABLE newTriggerableEvent #-}
+  newTriggerableEvent = lift newTriggerableEvent
+  {-# INLINEABLE newLazyTriggerableEvent #-}
+  newLazyTriggerableEvent = lift . newLazyTriggerableEvent
 
 instance MonadRef m => MonadRef (PostBuildT t m) where
   type Ref (PostBuildT t m) = Ref m

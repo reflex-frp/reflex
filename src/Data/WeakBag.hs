@@ -1,15 +1,17 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE ExistentialQuantification #-}
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE UnboxedTuples #-}
 
 -- | This module defines the 'WeakBag' type, which represents a mutable
 -- collection of items that does not cause the items to be retained in memory.
 -- This is useful for situations where a value needs to be inspected or modified
 -- if it is still alive, but can be ignored if it is dead.
 module Data.WeakBag
-  ( WeakBag
+  ( WeakBag (..)
   , WeakBagTicket
   , empty
   , insert
@@ -17,10 +19,13 @@ module Data.WeakBag
   , traverse
   , traverse_
   , traverseWeakIntMap_
+  , traverseAndEmpty_
+  , traverseAndEmptyWeakIntMap_
   , remove
   ) where
 
 import Control.Exception
+import Control.Monad (unless)
 import Control.Monad.IO.Class
 import Data.Functor (void)
 import Data.IORef
@@ -31,6 +36,9 @@ import Prelude hiding (traverse)
 #if MIN_VERSION_base(4,13,0)
 import GHC.IORef (atomicModifyIORef'_)
 #endif
+import GHC.Exts (finalizeWeak#)
+import GHC.IO (IO (..))
+import GHC.Weak (Weak (..))
 import System.Mem.Weak
 
 -- | A 'WeakBag' holds a set of values of type @/a/@, but does not retain them -
@@ -111,13 +119,17 @@ traverse_ (WeakBag _ children) f =
 
 {-# INLINE traverseWeakIntMap_ #-}
 traverseWeakIntMap_ :: forall a m. MonadIO m => IntMap (Weak a) -> (a -> m ()) -> m ()
-traverseWeakIntMap_ items f = go items
+traverseWeakIntMap_ = traverseWeakIntMapWith_ deRefWeak
+
+{-# INLINE traverseWeakIntMapWith_ #-}
+traverseWeakIntMapWith_ :: forall a m. MonadIO m => (Weak a -> IO (Maybe a)) -> IntMap (Weak a) -> (a -> m ()) -> m ()
+traverseWeakIntMapWith_ readItem items f = go items
   where
     -- This is a very hot function in Reflex and directly recursing over the
     -- internal data structure is a noticable improvement over using forM_:
     go :: IntMap (Weak a) -> m ()
     go (IntMapBin l r) = go l >> go r
-    go (Tip _ c) = mapM_ f =<< liftIO (deRefWeak c)
+    go (Tip _ weakItem) = mapM_ f =<< liftIO (readItem weakItem)
     go Nil = pure ()
 
 pattern IntMapBin :: IntMap a -> IntMap a -> IntMap a
@@ -128,6 +140,26 @@ pattern IntMapBin l r <- IntMap.Internal.Bin _ _ l r
 #endif
 
 {-# COMPLETE IntMapBin, Tip, Nil #-}
+
+{-# INLINE traverseAndEmpty_ #-}
+traverseAndEmpty_ :: MonadIO m => WeakBag a -> (a -> m ()) -> m ()
+traverseAndEmpty_ (WeakBag _ children) f = do
+  items <- liftIO $ readIORef children
+  liftIO $ unless (IntMap.null items) $ writeIORef children IntMap.empty
+  traverseAndEmptyWeakIntMap_ items f
+
+{-# INLINE traverseAndEmptyWeakIntMap_ #-}
+traverseAndEmptyWeakIntMap_ :: MonadIO m => IntMap (Weak a) -> (a -> m ()) -> m ()
+traverseAndEmptyWeakIntMap_ = traverseWeakIntMapWith_ deRefAndFinalize
+  where
+    deRefAndFinalize weakItem = do
+      maybeItem <- deRefWeak weakItem
+      finalizeWithoutRunningFinalizer weakItem
+      pure maybeItem
+
+finalizeWithoutRunningFinalizer :: Weak a -> IO ()
+finalizeWithoutRunningFinalizer (Weak w) = IO $ \s -> case finalizeWeak# w s of
+  (# s', _, _ #) -> (# s', () #)
 
 {-# DEPRECATED traverse "Use 'traverse_' instead" #-}
 traverse :: MonadIO m => WeakBag a -> (a -> m ()) -> m ()

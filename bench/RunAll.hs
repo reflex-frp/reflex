@@ -111,6 +111,12 @@ benchmarks = implGroup "spider" runSpiderHost cases
     dynamics n = group ("dynamics " <> show n) $ Focused.dynamics n
     shared w = group ("sharedInvalidators " <> show w) $ Focused.sharedInvalidators w
     eventWriter w = group ("eventWriter " <> show w) $ Focused.eventWriters w
+    eventsDying n = group ("eventsDying " <> show n) $ Focused.eventsDying n
+    eventsDyingPerFrame n = group ("eventsDyingPerFrame " <> show n) $ Focused.eventsDyingPerFrame n
+    giantCycle n frames = group ("giantCycle " <> show (n, frames)) $ Focused.giantCycles n frames
+    dyingCascade n frames = group ("dyingCascade " <> show (n, frames)) $ Focused.dyingCascades n frames
+    pullDiamond depth frames = group ("pullDiamond " <> show (depth, frames)) $ Focused.pullDiamonds depth frames
+    emptyFrame frames = group ("emptyFrame " <> show frames) $ Focused.emptyFrames frames
     cases =
       concat
         [ sub 100 40
@@ -133,6 +139,18 @@ benchmarks = implGroup "spider" runSpiderHost cases
         , shared 1000
         , eventWriter 100
         , eventWriter 1000
+        , eventsDying 100
+        , eventsDying 200
+        , eventsDying 400
+        , eventsDyingPerFrame 1000
+        , eventsDyingPerFrame 2000
+        , eventsDyingPerFrame 4000
+        , giantCycle 2000 2
+        , giantCycle 10000 1
+        , dyingCascade 1000 2
+        , dyingCascade 2000 1
+        , pullDiamond 16 10
+        , emptyFrame 10000
         ]
 
 pattern RunTestCaseFlag = "--run-test-case"

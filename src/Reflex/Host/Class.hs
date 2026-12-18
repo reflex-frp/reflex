@@ -1,4 +1,5 @@
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE DefaultSignatures #-}
 {-# LANGUAGE ExistentialQuantification #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
@@ -65,8 +66,28 @@ class
 
 -- | Monads in which a host can get an 'EventHandle' for an event.
 class (Reflex t, Monad m) => MonadSubscribeEvent t m | m -> t where
-  -- | Return a handle for reading the event with 'readEvent'.
+  -- | Return a handle for reading the event with 'readEvent'. The callback is
+  -- called when the implementation knows that the event won't occur anymore.
+  -- The callback must not run a frame. If the event is already
+  -- known to not occur, 'Nothing' is returned.
+  subscribeEventUntilEnd
+    :: IO ()
+    -> Event t a
+    -> m (Maybe (EventHandle t a))
+  default subscribeEventUntilEnd
+    :: (m ~ f m', MonadTrans f, MonadSubscribeEvent t m')
+    => IO ()
+    -> Event t a
+    -> m (Maybe (EventHandle t a))
+  subscribeEventUntilEnd onEnd = lift . subscribeEventUntilEnd onEnd
+
+  -- | Like 'subscribeEventUntilEnd', but without the callback.
   subscribeEvent :: Event t a -> m (EventHandle t a)
+  default subscribeEvent
+    :: (m ~ f m', MonadTrans f, MonadSubscribeEvent t m')
+    => Event t a
+    -> m (EventHandle t a)
+  subscribeEvent = lift . subscribeEvent
 
 -- | Monads that can read events, such as the 'ReadPhase' of a host.
 class (ReflexHost t, Applicative m, Monad m) => MonadReadEvent t m | m -> t where
@@ -80,29 +101,43 @@ class (Applicative m, Monad m) => MonadReflexCreateTrigger t m | m -> t where
   -- trigger. The event occurs at /t/ when its trigger is in the occurrence
   -- list of the 'hostFrameAndRead' call at /t/.
   --
-  -- The setup callback runs before the event can affect the program, so you
-  -- can start the event source only when it's needed. It gets the trigger
-  -- too, so you don't need 'mfix'. It returns a teardown action, which may
-  -- run some time after the event stops affecting the program. After a
-  -- teardown the event can be set up again, and a teardown always finishes
-  -- before the next setup starts.
+  -- The setup callback runs before the event can affect the program, so you can
+  -- start the event source only when it's needed. It gets the trigger too to
+  -- help you avoid an 'mfix'. It returns a teardown action, which may run some
+  -- time after the event stops affecting the program. After a teardown the
+  -- event can be set up again, and a teardown always finishes before the next
+  -- setup starts.
   --
   -- Setup and teardown must not run a frame.
-  newEventWithTrigger :: (EventTrigger t a -> IO (IO ())) -> m (Event t a, EventTrigger t a)
+  --
+  -- Returns an action that marks the event as ended. The event ends at the
+  -- start of the next frame, and after that the trigger does nothing.
+  -- Implementations use this to stop doing work and free memory. You can call
+  -- the end action more than once.
+  newLazyEventWithTrigger :: (EventTrigger t a -> IO (IO ())) -> m (Event t a, EventTrigger t a, IO ())
 
-  -- | Like 'newEventWithTrigger', for an event with a key. Each key is set up
-  -- and torn down separately.
+  -- Note about 'newEventWithTrigger': implementations could mark an event as
+  -- ended using a finalizer on the trigger; this doesn't work for the lazy
+  -- version since events can be arbitrarily resurrected as long as the Event
+  -- itself is referenced.
+
+  -- | Like 'newLazyEventWithTrigger' but without setup and teardown.
+  newEventWithTrigger :: m (Event t a, EventTrigger t a, IO ())
+
+  -- | Like 'newLazyEventWithTrigger', for an event with a key. Each key's
+  -- event is set up and torn down separately. The end action ends the events of
+  -- all keys.
   newFanEventWithTrigger
     :: GCompare k
     => (forall a. k a -> EventTrigger t a -> IO (IO ()))
-    -> m (EventSelector t k, TriggerSelector t k)
+    -> m (EventSelector t k, TriggerSelector t k, IO ())
 
 -- | The triggers of a root created by 'newFanEventWithTrigger'.
 newtype TriggerSelector t k = TriggerSelector {selectTrigger :: forall a. k a -> EventTrigger t a}
 
--- | Creates a root 'Event' without a setup callback.
+-- | Like 'newEventWithTrigger', without the end action.
 newEventAndTrigger :: MonadReflexCreateTrigger t m => m (Event t a, EventTrigger t a)
-newEventAndTrigger = newEventWithTrigger $ \_ -> pure (pure ())
+newEventAndTrigger = (\(e, trigger, _) -> (e, trigger)) <$> newEventWithTrigger
 
 -- | 'MonadReflexHost' designates monads that can run reflex frames.
 class
@@ -157,77 +192,91 @@ fireEvents dm = fireEventsAndRead dm $ return ()
 --------------------------------------------------------------------------------
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (ReaderT r m) where
-  newEventWithTrigger = lift . newEventWithTrigger
   newFanEventWithTrigger initializer = lift $ newFanEventWithTrigger initializer
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  newEventWithTrigger = lift newEventWithTrigger
 
 instance MonadSubscribeEvent t m => MonadSubscribeEvent t (ReaderT r m) where
   subscribeEvent = lift . subscribeEvent
+  subscribeEventUntilEnd onEnd = lift . subscribeEventUntilEnd onEnd
 
 instance MonadReflexHost t m => MonadReflexHost t (ReaderT r m) where
   type ReadPhase (ReaderT r m) = ReadPhase m
   hostFrameAndRead = lift . hostFrameAndRead
 
 instance (MonadReflexCreateTrigger t m, Monoid w) => MonadReflexCreateTrigger t (WriterT w m) where
-  newEventWithTrigger = lift . newEventWithTrigger
   newFanEventWithTrigger initializer = lift $ newFanEventWithTrigger initializer
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  newEventWithTrigger = lift newEventWithTrigger
 
 instance (MonadSubscribeEvent t m, Monoid w) => MonadSubscribeEvent t (WriterT w m) where
   subscribeEvent = lift . subscribeEvent
+  subscribeEventUntilEnd onEnd = lift . subscribeEventUntilEnd onEnd
 
 instance (MonadReflexHost t m, Monoid w) => MonadReflexHost t (WriterT w m) where
   type ReadPhase (WriterT w m) = ReadPhase m
   hostFrameAndRead = lift . hostFrameAndRead
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (StateT s m) where
-  newEventWithTrigger = lift . newEventWithTrigger
   newFanEventWithTrigger initializer = lift $ newFanEventWithTrigger initializer
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  newEventWithTrigger = lift newEventWithTrigger
 
 instance MonadSubscribeEvent t m => MonadSubscribeEvent t (StateT r m) where
   subscribeEvent = lift . subscribeEvent
+  subscribeEventUntilEnd onEnd = lift . subscribeEventUntilEnd onEnd
 
 instance MonadReflexHost t m => MonadReflexHost t (StateT s m) where
   type ReadPhase (StateT s m) = ReadPhase m
   hostFrameAndRead = lift . hostFrameAndRead
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (Strict.StateT s m) where
-  newEventWithTrigger = lift . newEventWithTrigger
   newFanEventWithTrigger initializer = lift $ newFanEventWithTrigger initializer
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  newEventWithTrigger = lift newEventWithTrigger
 
 instance MonadSubscribeEvent t m => MonadSubscribeEvent t (Strict.StateT r m) where
   subscribeEvent = lift . subscribeEvent
+  subscribeEventUntilEnd onEnd = lift . subscribeEventUntilEnd onEnd
 
 instance MonadReflexHost t m => MonadReflexHost t (Strict.StateT s m) where
   type ReadPhase (Strict.StateT s m) = ReadPhase m
   hostFrameAndRead = lift . hostFrameAndRead
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (ContT r m) where
-  newEventWithTrigger = lift . newEventWithTrigger
   newFanEventWithTrigger initializer = lift $ newFanEventWithTrigger initializer
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  newEventWithTrigger = lift newEventWithTrigger
 
 instance MonadSubscribeEvent t m => MonadSubscribeEvent t (ContT r m) where
   subscribeEvent = lift . subscribeEvent
+  subscribeEventUntilEnd onEnd = lift . subscribeEventUntilEnd onEnd
 
 instance MonadReflexHost t m => MonadReflexHost t (ContT r m) where
   type ReadPhase (ContT r m) = ReadPhase m
   hostFrameAndRead = lift . hostFrameAndRead
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (ExceptT e m) where
-  newEventWithTrigger = lift . newEventWithTrigger
   newFanEventWithTrigger initializer = lift $ newFanEventWithTrigger initializer
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  newEventWithTrigger = lift newEventWithTrigger
 
 instance MonadSubscribeEvent t m => MonadSubscribeEvent t (ExceptT r m) where
   subscribeEvent = lift . subscribeEvent
+  subscribeEventUntilEnd onEnd = lift . subscribeEventUntilEnd onEnd
 
 instance MonadReflexHost t m => MonadReflexHost t (ExceptT e m) where
   type ReadPhase (ExceptT e m) = ReadPhase m
   hostFrameAndRead = lift . hostFrameAndRead
 
 instance (MonadReflexCreateTrigger t m, Monoid w) => MonadReflexCreateTrigger t (RWST r w s m) where
-  newEventWithTrigger = lift . newEventWithTrigger
   newFanEventWithTrigger initializer = lift $ newFanEventWithTrigger initializer
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  newEventWithTrigger = lift newEventWithTrigger
 
 instance (MonadSubscribeEvent t m, Monoid w) => MonadSubscribeEvent t (RWST r w s m) where
   subscribeEvent = lift . subscribeEvent
+  subscribeEventUntilEnd onEnd = lift . subscribeEventUntilEnd onEnd
 
 instance (MonadReflexHost t m, Monoid w) => MonadReflexHost t (RWST r w s m) where
   type ReadPhase (RWST r w s m) = ReadPhase m

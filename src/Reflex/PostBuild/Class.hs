@@ -1,6 +1,8 @@
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE FunctionalDependencies #-}
 {-# LANGUAGE UndecidableInstances #-}
+-- for the deprecated PostBuildT instance
+{-# OPTIONS_GHC -Wno-deprecations #-}
 
 -- | DEPRECATED module. Use 'now' instead of 'getPostBuild'.
 module Reflex.PostBuild.Class

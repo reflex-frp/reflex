@@ -55,9 +55,9 @@ class (Reflex t, Monad (Performable m), Monad m) => PerformEvent t m | m -> t wh
 {-# INLINEABLE performEventAsync #-}
 performEventAsync :: (TriggerEvent t m, PerformEvent t m) => Event t ((a -> IO ()) -> Performable m ()) -> m (Event t a)
 performEventAsync e = do
-  (eOut, triggerEOut) <- newTriggerEvent
-  performEvent_ $ fmap ($ triggerEOut) e
-  return eOut
+  TriggerableEvent results triggerResult _ <- newTriggerableEvent
+  performEvent_ $ fmap ($ \a -> triggerResult a (pure ())) e
+  pure results
 
 instance PerformEvent t m => PerformEvent t (ReaderT r m) where
   type Performable (ReaderT r m) = ReaderT r (Performable m)

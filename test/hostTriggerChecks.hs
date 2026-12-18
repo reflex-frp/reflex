@@ -5,8 +5,6 @@
 -- | Checks of what a host sees through trigger refs and event handles.
 module Main (main) where
 
-import Control.Concurrent (yield)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, tryTakeMVar)
 import Control.Exception (evaluate)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
@@ -14,13 +12,12 @@ import Control.Monad.Ref (readRef)
 import Data.Dependent.Sum ((==>))
 import Data.IORef
 import Data.Maybe (catMaybes, isNothing)
-import System.Mem (performMajorGC)
-import System.Mem.Weak (mkWeakPtr)
 import Test.Tasty (TestTree, defaultMain, testGroup)
 import Test.Tasty.HUnit
 
 import Reflex
 import Reflex.Host.Class
+import Test.Collect (collectAndSettle)
 
 type T = SpiderTimeline Global
 
@@ -52,9 +49,6 @@ triggerKeptAcrossTeardownReachesNewSubscribers =
     assertBool "the event was torn down before the frame" torndown
     assertEqual "occurrence read through the handle" (Just 1) occurrence
 
--- | In "Reflex.Pure", @coincidence (inner <\$ outer)@ occurs whenever @outer@
--- and @inner@ occur at the same instant. Only a host that fires several
--- triggers in one frame can run into this.
 coincidenceOfRootWithoutSubscribers :: TestTree
 coincidenceOfRootWithoutSubscribers =
   testCase "coincidence of a root that has no subscriber before the frame" $ do
@@ -100,7 +94,7 @@ droppedEventHandleTearsDownRoot =
   testCase "dropping the only event handle runs the root's teardown" $ do
     setUpCount <- newIORef (0 :: Int)
     countWhileSubscribed <- runSpiderHost $ do
-      (e, _) <- newEventWithTrigger $ \_ -> do
+      (e, _, _) <- newLazyEventWithTrigger $ \_ -> do
         modifyIORef' setUpCount succ
         pure $ modifyIORef' setUpCount pred
       subscribeAndDropHandle e
@@ -110,12 +104,10 @@ droppedEventHandleTearsDownRoot =
     assertEqual "set-up count with a live handle" 1 countWhileSubscribed
     assertEqual "set-up count after the handle is collected" 0 countAfterCollection
 
--- | A root whose setup writes its trigger to the ref and whose teardown
--- empties the ref.
 newLazyEventWithTriggerRef :: SpiderHost Global (Event T Int, TriggerRef Int)
 newLazyEventWithTriggerRef = do
   triggerRef <- liftIO $ newIORef Nothing
-  (e, _) <- newEventWithTrigger $ \trigger -> do
+  (e, _, _) <- newLazyEventWithTrigger $ \trigger -> do
     writeIORef triggerRef (Just trigger)
     pure $ writeIORef triggerRef Nothing
   pure (e, triggerRef)
@@ -140,21 +132,3 @@ fireOuterAndInner
 fireOuterAndInner handle outerTrigger innerTrigger =
   fireEventsAndRead (catMaybes [(==> 1) <$> outerTrigger, (==> 2) <$> innerTrigger]) $
     readEvent handle
-
-collectAndSettle :: IO ()
-collectAndSettle = do
-  done <- newEmptyMVar
-  sentinel <- newIORef ()
-  weakSentinel <- mkWeakPtr sentinel (Just (putMVar done ()))
-  writeIORef sentinel ()
-  performMajorGC
-  let spin :: Int -> IO ()
-      spin retries =
-        tryTakeMVar done >>= \case
-          Just () -> pure ()
-          Nothing
-            | retries <= 0 -> putStrLn "  warning: sentinel finalizer did not run"
-            | otherwise -> yield >> performMajorGC >> spin (retries - 1)
-  spin 1000
-  _ <- evaluate weakSentinel
-  pure ()

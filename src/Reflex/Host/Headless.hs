@@ -1,5 +1,6 @@
 {-# LANGUAGE ConstraintKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeFamilies #-}
@@ -63,21 +64,23 @@ runHeadlessApp
   -> IO a
 runHeadlessApp guest =
   withSpiderTimeline $ runSpiderHostForTimeline $ do
-    triggerInvocationQueue <- liftIO newChan
+    triggerQueue <- liftIO newChan
     let stopAtShutdown shutdownEventHandle () = do
           shutdownOccurrence <- readEvent shutdownEventHandle
           pure $ maybe (Right ()) Left shutdownOccurrence
     (_, shutdownEventHandle, shutdownDuringStartup, fireCommand) <-
       hostPerformEventTAndRead
-        (runTriggerEventT guest (writeChan triggerInvocationQueue))
+        (runTriggerEventT guest (writeChan triggerQueue))
         subscribeEvent
         ()
         stopAtShutdown
     case shutdownDuringStartup of
       Left exitResult -> pure exitResult
       Right () -> fix $ \loop -> do
-        invocations <- liftIO $ readChan triggerInvocationQueue
-        let occurrences = [trigger ==> a | trigger :=> TriggerInvocation a _ <- invocations]
+        entries <- liftIO $ readChan triggerQueue
+        let occurrences = [trigger ==> a | TriggerQueueOccurrence (trigger :=> TriggerInvocation a _) <- entries]
         shutdownOrContinue <- runFireCommandAndRead fireCommand occurrences () (stopAtShutdown shutdownEventHandle)
-        liftIO $ for_ invocations $ \(_ :=> TriggerInvocation _ onComplete) -> onComplete
+        liftIO $ for_ entries $ \case
+          TriggerQueueOccurrence (_ :=> TriggerInvocation _ onComplete) -> onComplete
+          TriggerQueueEnd endEvent -> endEvent
         either pure (const loop) shutdownOrContinue

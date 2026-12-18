@@ -28,7 +28,7 @@ import Witherable (Filterable)
 
 import Reflex
 import Reflex.EventWriter.Base
-import Reflex.Spider.Internal (EventLoopException)
+import Reflex.Spider.Internal (EventLoopException (..))
 import Test.Run
 
 #if defined(MIN_VERSION_these_lens) || (MIN_VERSION_these(0,8,0) && !MIN_VERSION_these(0,9,0))
@@ -115,6 +115,15 @@ switchLoop03 (e1, e2) = do
       d <- count (align e' e1)
   return $ updated d
 
+-- | The loop of 'switchLoop01', with a merge as the parent-change event of the
+-- switch. The merge is not in the loop. It is a subscriber of @updated d@, so
+-- the loop makes its height invalid too.
+switchLoop04 :: Widget t m => (Event t Int, Event t ()) -> m (Event t Int)
+switchLoop04 (e1, e2) = do
+  rec e' <- connectButton (leftmost [void (updated d), e2]) (updated d)
+      d <- count (align e' e1)
+  return $ updated d
+
 staticLoop01 :: Widget t m => (Event t Int, Event t ()) -> m (Event t Int)
 staticLoop01 (e1, e2) = do
   rec d <- foldDyn (+) (0 :: Int) (1 <$ align e1 (updated d))
@@ -133,6 +142,35 @@ buildStaticLoop (e1, e2) = switchHold never buildLoop
 splitThese :: Filterable f => f (These a b) -> (f a, f b)
 splitThese f = (mapMaybe (preview here) f, mapMaybe (preview there) f)
 
+-- | Runs a test with an input that fires @e1@ and @e2@, for at most 50
+-- milliseconds.
+runLoopTest :: ((Event Spider Int, Event Spider ()) -> PerformEventT Spider (SpiderHost Global) (Event Spider Int)) -> IO (Maybe [[Maybe Int]])
+runLoopTest test = timeout (milliseconds 50) $ runApp' (test . splitThese) (Just <$> occs)
+  where
+    milliseconds = (* 1000)
+    occs = [This 1, This 2, That (), This 3, That (), This 1]
+
+#ifdef DEBUG_CYCLES
+-- | The loops of 'switchLoop01' and 'switchLoop04' consist of the same nodes.
+-- Without profiling the reported stacks are empty, so the test compares the
+-- number of reported nodes.
+loopNodeReportTests :: Spec
+loopNodeReportTests =
+  it "reports as many nodes for switchLoop04 as for switchLoop01" $ do
+    nodesInLoop <- reportedNodeCount switchLoop01
+    reportedNodeCount switchLoop04 `shouldReturn` nodesInLoop
+  where
+    reportedNodeCount test = do
+      result <- try $ runLoopTest test
+      case result of
+        Left (EventLoopException stacks) -> pure $ length stacks
+        Right _ -> expectationFailure "no EventLoopException" >> pure 0
+#else
+-- | Without @DEBUG_CYCLES@, 'EventLoopException' does not contain the nodes.
+loopNodeReportTests :: Spec
+loopNodeReportTests = pure ()
+#endif
+
 main :: IO ()
 main = hspec $ do
   describe "DebugCycles" $ do
@@ -142,6 +180,9 @@ main = hspec $ do
       check switchLoop02
     it "throws EventLoopException on switchLoop03" $ do
       check switchLoop03
+    it "throws EventLoopException on switchLoop04" $ do
+      check switchLoop04
+    loopNodeReportTests
     it "throws EventLoopException on buildSwitchLoop" $ do
       check $ buildLoop switchLoop01
     xit "throws EventLoopException on mergeLoop" $ do
@@ -159,9 +200,4 @@ main = hspec $ do
     it "throws EventLoopException on buildCoincidenceLoop" $ do
       check $ buildLoop coincidenceLoop
   where
-    milliseconds = (* 1000)
-    occs = [This 1, This 2, That (), This 3, That (), This 1]
-    check test = do
-      let action = timeout (milliseconds 50) $ do
-            runApp' (test . splitThese) (Just <$> occs)
-      action `shouldThrow` (const True :: Selector EventLoopException)
+    check test = runLoopTest test `shouldThrow` (const True :: Selector EventLoopException)

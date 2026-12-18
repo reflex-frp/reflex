@@ -78,12 +78,14 @@ hostPerf ref = S.runSpiderHost $ do
         $ S.hold DMap.empty
         -- Construct a new heap object for the subscriber, invalidating any weak references to the subscriber if they are not retained
         $ ( \e -> S.Event $ \sub -> do
-              S.SubscribeResult s o <-
+              mResult <-
                 S.subscribeAndRead e $
                   sub
                     { S.subscriberPropagate = S.subscriberPropagate sub
                     }
-              return (S.SubscribeResult s o)
+              pure $ case mResult of
+                S.EventDead -> S.EventDead
+                S.SubscribeResult s o -> S.SubscribeResult s o
           )
         $ runIdentity . runIdentity
           <$> S.selectG
