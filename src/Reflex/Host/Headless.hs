@@ -4,6 +4,8 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
+-- for deprecated NotReady and PostBuild constraints
+{-# OPTIONS_GHC -Wno-deprecations #-}
 
 module Reflex.Host.Headless where
 
@@ -67,10 +69,7 @@ runHeadlessApp guest =
           pure $ maybe (Right ()) Left shutdownOccurrence
     (_, shutdownEventHandle, shutdownDuringStartup, fireCommand) <-
       hostPerformEventTAndRead
-        ( runPostBuildT
-            . flip runTriggerEventT (writeChan triggerInvocationQueue)
-            $ guest
-        )
+        (runTriggerEventT guest (writeChan triggerInvocationQueue))
         subscribeEvent
         ()
         stopAtShutdown

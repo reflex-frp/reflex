@@ -228,7 +228,7 @@ testCases =
       d <-
         foldDyn (:) [] $
           pushAlways (\a -> foldDyn (:) [a] e) e
-      let b = current (join (fmap distributeListOverDynPure d))
+      let b = current (join (fmap distributeListOverDyn d))
       return (b, e)
   , (,) "joinDyn" $ TestCase (Map.singleton 0 (0 :: Int), Map.fromList [(1, "qwer"), (2, "lkj")]) $ \(b, e) -> do
       bb <- hold "b" e

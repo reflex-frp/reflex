@@ -44,19 +44,18 @@ onlyTheNewestChildIsAlive network = do
         modifyIORef' childWeaksNewestFirst (weak :)
         pure childRef
   aliveNewestFirst <- runSpiderHost $ do
-    (replace, replaceTriggerRef) <- newEventWithTriggerRef
-    (pulse, pulseTriggerRef) <- newEventWithTriggerRef
+    (replace, replaceTrigger) <- newEventAndTrigger
+    (pulse, pulseTrigger) <- newEventAndTrigger
     (_, _, _, FireCommand fire) <-
       hostPerformEventTAndRead (network pulse newChildRef replace) pure () (\_ () -> pure $ Right @() ())
-    let fireTrigger triggerRef = do
-          Just trigger <- liftIO $ readIORef triggerRef
+    let fireTrigger trigger =
           void $ fire [trigger :=> Identity ()] () (\() -> pure $ Right @() ())
-    replicateM_ replacementCount $ fireTrigger replaceTriggerRef
+    replicateM_ replacementCount $ fireTrigger replaceTrigger
     aliveNewestFirst <- liftIO $ do
       performMajorGC
       traverse (fmap isJust . deRefWeak) =<< readIORef childWeaksNewestFirst
     -- Uses the network after the check, so that the GC can't collect it.
-    fireTrigger pulseTriggerRef
+    fireTrigger pulseTrigger
     pure aliveNewestFirst
   assertEqual "children built" (replacementCount + 1) (length aliveNewestFirst)
   assertEqual

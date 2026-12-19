@@ -41,7 +41,7 @@ scannedDyn = fmap (fmap reverse) . foldedDyn (<>) . fmap pure
 scanInnerDyns :: (Reflex t, MonadHold t m) => Dynamic t (Dynamic t a) -> m (Dynamic t [a])
 scanInnerDyns d = do
   scans <- scannedDyn d
-  return (join (fmap distributeListOverDynPure scans))
+  return (join (fmap distributeListOverDyn scans))
 
 {- HLINT ignore testCases "Functor law" -}
 {- HLINT ignore testCases "Use =<<" -}
@@ -281,7 +281,7 @@ testCases =
         foldDyn (:) [] $
           pushAlways (\a -> foldDyn (:) [a] e) e
 
-      return $ current (join (fmap distributeListOverDynPure d))
+      return $ current (join (fmap distributeListOverDyn d))
   , testE' "joinDyn" [(1, "b"), (2, "b"), (5, "c"), (7, "d"), (8, "e")] $ do
       e <- events1
       bb <- hold "b" e

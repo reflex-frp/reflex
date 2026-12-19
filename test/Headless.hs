@@ -6,5 +6,5 @@ import Reflex.Host.Headless (runHeadlessApp)
 main :: IO ()
 main = do
   runHeadlessApp $ do
-    pb <- getPostBuild
+    pb <- now
     performEvent (pure <$> pb)
