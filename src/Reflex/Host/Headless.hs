@@ -4,10 +4,12 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
+-- for deprecated NotReady and PostBuild constraints
+{-# OPTIONS_GHC -Wno-deprecations #-}
 
 module Reflex.Host.Headless where
 
-import Control.Concurrent.Chan (newChan, readChan)
+import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Monad.Catch (MonadCatch, MonadMask, MonadThrow)
 import Control.Monad.Fix (MonadFix, fix)
 import Control.Monad.IO.Class (MonadIO, liftIO)
@@ -15,9 +17,7 @@ import Control.Monad.Primitive (PrimMonad)
 import Control.Monad.Ref (MonadRef, Ref)
 import Data.Dependent.Sum (DSum (..), (==>))
 import Data.Foldable (for_)
-import Data.IORef (IORef, readIORef)
-import Data.Maybe (catMaybes)
-import Data.Traversable (for)
+import Data.IORef (IORef)
 
 import Reflex
 import Reflex.Host.Class
@@ -39,6 +39,7 @@ type MonadHeadlessApp t m =
   , MonadSample t m
   , MonadThrow m
   , MonadThrow (Performable m)
+  , NotReady t m
   , PerformEvent t m
   , PostBuild t m
   , PrimMonad (HostFrame t)
@@ -47,6 +48,8 @@ type MonadHeadlessApp t m =
   , ReflexHost t
   , TriggerEvent t m
   )
+
+-- TODO: use denotative language.
 
 -- | Run a headless FRP network. Inside the action, you will most probably use
 -- the capabilities provided by the 'TriggerEvent' and 'PerformEvent' type
@@ -60,32 +63,21 @@ runHeadlessApp
   -> IO a
 runHeadlessApp guest =
   withSpiderTimeline $ runSpiderHostForTimeline $ do
-    -- Queue of externally-triggered events awaiting processing.
-    events <- liftIO newChan
-    -- Fold used both for the initial settle and for every event frame: stop as
-    -- soon as the guest's shutdown 'Event' occurs, otherwise keep draining.
-    let untilShutdown handle () = do
-          mExit <- sequence =<< readEvent handle
-          pure $ maybe (Right ()) Left mExit
-    (_, shutdownEventHandle, shutdownImmediately, fc) <-
+    triggerInvocationQueue <- liftIO newChan
+    let stopAtShutdown shutdownEventHandle () = do
+          shutdownOccurrence <- readEvent shutdownEventHandle
+          pure $ maybe (Right ()) Left shutdownOccurrence
+    (_, shutdownEventHandle, shutdownDuringStartup, fireCommand) <-
       hostPerformEventTAndRead
-        ( runPostBuildT -- guest can access the post-build 'Event'
-            . flip runTriggerEventT events -- guest can create triggers, queued to 'events'
-            $ guest
-        )
+        (runTriggerEventT guest (writeChan triggerInvocationQueue))
         subscribeEvent
         ()
-        untilShutdown
-    case shutdownImmediately of
+        stopAtShutdown
+    case shutdownDuringStartup of
       Left exitResult -> pure exitResult
-      -- Main loop: block for the next external event, fire it, perform the effects
-      -- aborting the moment the shutdown 'Event' occurs.
       Right () -> fix $ \loop -> do
-        ers <- liftIO $ readChan events
-        mes <- liftIO $
-          for ers $ \(EventTriggerRef er :=> TriggerInvocation a _) -> do
-            me <- readIORef er
-            pure $ fmap (==> a) me
-        mExit <- runFireCommandAndRead fc (catMaybes mes) () (untilShutdown shutdownEventHandle)
-        liftIO $ for_ ers $ \(_ :=> TriggerInvocation _ cb) -> cb
-        either pure (const loop) mExit
+        invocations <- liftIO $ readChan triggerInvocationQueue
+        let occurrences = [trigger ==> a | trigger :=> TriggerInvocation a _ <- invocations]
+        shutdownOrContinue <- runFireCommandAndRead fireCommand occurrences () (stopAtShutdown shutdownEventHandle)
+        liftIO $ for_ invocations $ \(_ :=> TriggerInvocation _ onComplete) -> onComplete
+        either pure (const loop) shutdownOrContinue

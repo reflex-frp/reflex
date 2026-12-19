@@ -4,19 +4,16 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 
 -- | This module defines 'TriggerEventT', the standard implementation of
 -- 'TriggerEvent'.
 module Reflex.TriggerEvent.Base
   ( TriggerEventT (..)
   , runTriggerEventT
-  , askEvents
+  , askEnqueueTriggerInvocations
   , TriggerInvocation (..)
-  , EventTriggerRef (..)
   ) where
 
-import Control.Concurrent
 import Control.Monad.Catch (MonadCatch, MonadMask, MonadThrow)
 import Control.Monad.Exception
 import Control.Monad.Fix
@@ -25,7 +22,6 @@ import Control.Monad.Reader
 import Control.Monad.Ref
 import Data.Coerce
 import Data.Dependent.Sum
-import Data.IORef
 import qualified Data.Semigroup as S
 
 #if !MIN_VERSION_base(4,18,0)
@@ -39,22 +35,19 @@ import Reflex.Host.Class
 import Reflex.PerformEvent.Class
 import Reflex.TriggerEvent.Class
 
--- | A value with which to fire an 'Event', as well as a callback to invoke
--- after its propagation has completed.
+-- | The value of an occurrence, and an action to run after the frame in which
+-- it occurs.
 data TriggerInvocation a = TriggerInvocation a (IO ())
 
--- | A reference to an 'EventTrigger' suitable for firing with 'TriggerEventT'.
-newtype EventTriggerRef t a = EventTriggerRef {unEventTriggerRef :: IORef (Maybe (EventTrigger t a))}
-
 -- | A basic implementation of 'TriggerEvent'.
-newtype TriggerEventT t m a = TriggerEventT {unTriggerEventT :: ReaderT (Chan [DSum (EventTriggerRef t) TriggerInvocation]) m a}
+newtype TriggerEventT t m a = TriggerEventT {unTriggerEventT :: ReaderT ([DSum (EventTrigger t) TriggerInvocation] -> IO ()) m a}
   deriving (Applicative, Functor, Monad, MonadAsyncException, MonadCatch, MonadException, MonadFix, MonadIO, MonadMask, MonadThrow)
 
--- | Run a 'TriggerEventT' action.  The argument should be a 'Chan' into which
--- 'TriggerInvocation's can be passed; it is expected that some other thread
--- will be responsible for popping values out of the 'Chan' and firing their
--- 'EventTrigger's.
-runTriggerEventT :: TriggerEventT t m a -> Chan [DSum (EventTriggerRef t) TriggerInvocation] -> m a
+-- | Run a 'TriggerEventT' action.  The function gets the 'TriggerInvocation's
+-- of each call of a trigger function, on the thread of that call.  It should
+-- queue them, for example with 'Control.Concurrent.Chan.writeChan', for the
+-- thread that runs the frames in which they occur.
+runTriggerEventT :: TriggerEventT t m a -> ([DSum (EventTrigger t) TriggerInvocation] -> IO ()) -> m a
 runTriggerEventT = runReaderT . unTriggerEventT
 
 instance MonadTrans (TriggerEventT t) where
@@ -79,28 +72,13 @@ instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (TriggerEven
   {-# INLINEABLE newFanEventWithTrigger #-}
   newFanEventWithTrigger f = lift $ newFanEventWithTrigger f
 
-instance (Monad m, MonadRef m, Ref m ~ Ref IO, MonadReflexCreateTrigger t m) => TriggerEvent t (TriggerEventT t m) where
-  {-# INLINEABLE newTriggerEvent #-}
-  newTriggerEvent = do
-    (e, t) <- newTriggerEventWithOnComplete
-    return (e, \a -> t a $ return ())
-  {-# INLINEABLE newTriggerEventWithOnComplete #-}
-  newTriggerEventWithOnComplete = do
-    events <- askEvents
-    (eResult, reResultTrigger) <- lift newEventWithTriggerRef
-    return . (,) eResult $ \a cb ->
-      writeChan events [EventTriggerRef reResultTrigger :=> TriggerInvocation a cb]
-  {-# INLINEABLE newEventWithLazyTriggerWithOnComplete #-}
-  newEventWithLazyTriggerWithOnComplete f = do
-    events <- askEvents
-    reResultTrigger <- newRef Nothing
-    lift . newEventWithTrigger $ \t -> do
-      writeRef reResultTrigger $ Just t
-      teardown <- f $ \a cb ->
-        writeChan events [EventTriggerRef reResultTrigger :=> TriggerInvocation a cb]
-      return $ do
-        writeRef reResultTrigger Nothing
-        teardown
+instance MonadReflexCreateTrigger t m => TriggerEvent t (TriggerEventT t m) where
+  {-# INLINEABLE newTriggerEventWithSetup #-}
+  newTriggerEventWithSetup setup = do
+    enqueue <- askEnqueueTriggerInvocations
+    let fireWith trigger a onComplete = enqueue [trigger :=> TriggerInvocation a onComplete]
+    (e, trigger) <- lift $ newEventWithTrigger $ setup . fireWith
+    return (e, fireWith trigger)
 
 instance MonadRef m => MonadRef (TriggerEventT t m) where
   type Ref (TriggerEventT t m) = Ref m
@@ -151,7 +129,6 @@ instance (Monoid a, Applicative m) => Monoid (TriggerEventT t m a) where
 instance (S.Semigroup a, Applicative m) => S.Semigroup (TriggerEventT t m a) where
   (<>) = liftA2 (S.<>)
 
--- | Retrieve the current 'Chan'; event trigger invocations pushed into it will
--- be fired.
-askEvents :: Monad m => TriggerEventT t m (Chan [DSum (EventTriggerRef t) TriggerInvocation])
-askEvents = TriggerEventT ask
+-- | Retrieve the function that 'runTriggerEventT' got.
+askEnqueueTriggerInvocations :: Monad m => TriggerEventT t m ([DSum (EventTrigger t) TriggerInvocation] -> IO ())
+askEnqueueTriggerInvocations = TriggerEventT ask

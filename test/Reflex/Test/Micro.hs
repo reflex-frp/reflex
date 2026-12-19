@@ -41,7 +41,7 @@ scannedDyn = fmap (fmap reverse) . foldedDyn (<>) . fmap pure
 scanInnerDyns :: (Reflex t, MonadHold t m) => Dynamic t (Dynamic t a) -> m (Dynamic t [a])
 scanInnerDyns d = do
   scans <- scannedDyn d
-  return (join (fmap distributeListOverDynPure scans))
+  return (join (fmap distributeListOverDyn scans))
 
 {- HLINT ignore testCases "Functor law" -}
 {- HLINT ignore testCases "Use =<<" -}
@@ -262,6 +262,14 @@ testCases =
           ]
       mergeMapIncrementalWithMove
         <$> holdIncremental (Map.singleton (0 :: Int) lo) patches
+  , testE' "mergeWithMove-coincidence-of-root-fired-later" [(2, Map.fromList [(1, ())])] $ do
+      -- 'plan' puts the event planned last first in the frame's trigger list,
+      -- so outer fires before inner in frame 1.
+      inner <- plan [(1, ())]
+      outer <- plan [(1, ())]
+      source <- plan [(2, ())]
+      mergeMapIncrementalWithMove
+        <$> holdIncremental (Map.singleton (0 :: Int) source) (coincidence ((moveMapKey 0 1 <$ inner) <$ outer))
   , testB' "holdWhileFiring" [(0, "x"), (1, "x"), (2, "a"), (3, "a"), (4, "a"), (5, "a"), (6, "a"), (7, "a"), (8, "a"), (9, "a")] $ do
       e <- events1
       eo <- headE e
@@ -273,7 +281,7 @@ testCases =
         foldDyn (:) [] $
           pushAlways (\a -> foldDyn (:) [a] e) e
 
-      return $ current (join (fmap distributeListOverDynPure d))
+      return $ current (join (fmap distributeListOverDyn d))
   , testE' "joinDyn" [(1, "b"), (2, "b"), (5, "c"), (7, "d"), (8, "e")] $ do
       e <- events1
       bb <- hold "b" e

@@ -900,13 +900,13 @@ behaviorPull !p = Behavior $ do
   val <- liftIO $ readIORef $ pullValue p
   case val of
     Just subscribed -> do
-      trackRead (pullSubscribedInvalidators subscribed) $ BehaviorSubscribedPull subscribed
+      trackRead (pullSubscribedInvalidators subscribed) $ ReadSetPull subscribed
       liftIO $ touch $ pullSubscribedOwnInvalidator subscribed
       return $ pullSubscribedValue subscribed
     Nothing -> do
       i <- liftIO $ newInvalidatorPull p
       wi <- liftIO $ mkWeakPtrWithDebug i "InvalidatorPull"
-      parentsRef <- liftIO $ newIORef []
+      parentsRef <- liftIO $ newIORef ReadSetEmpty
       !holdInits <- asks behaviorEnvHoldInits
       a <- liftIO $ runBehaviorM (pullCompute p) $ BehaviorEnv (Just wi) (Just parentsRef) holdInits
       inv0 <- maybeToList <$> asks behaviorEnvInvalidator
@@ -920,7 +920,7 @@ behaviorPull !p = Behavior $ do
               , pullSubscribedParents = parents
               }
       liftIO $ writeIORef (pullValue p) $ Just subscribed
-      asks behaviorEnvParents >>= mapM_ (\r -> liftIO $ modifyIORef' r (BehaviorSubscribedPull subscribed :))
+      asks behaviorEnvParents >>= mapM_ (\r -> liftIO $ modifyIORef' r $ ReadSetPull subscribed)
       return a
 
 behaviorDyn :: Patch p => Dyn x p -> Behavior x (PatchTarget p)
@@ -931,15 +931,15 @@ readHoldTracked :: Hold x p -> BehaviorM x (PatchTarget p)
 readHoldTracked h = do
   result <- liftIO $ readIORef $ holdValue h
   HoldLive _ invalidators _ <- liftIO $ readIORef $ holdState h
-  trackRead invalidators $ BehaviorSubscribedHold h
+  trackRead invalidators $ ReadSetHold h
   liftIO $ touch h -- Otherwise, if this gets inlined enough, the hold's parent reference may get collected
   return result
 
 {-# INLINE trackRead #-}
-trackRead :: IORef (InvalidatorList x) -> SomeBehaviorSubscribed x -> BehaviorM x ()
-trackRead invalidatorsRef subscribed = do
+trackRead :: IORef (InvalidatorList x) -> (BehaviorReadSet x -> BehaviorReadSet x) -> BehaviorM x ()
+trackRead invalidatorsRef addToReadSet = do
   asks behaviorEnvInvalidator >>= mapM_ (liftIO . addInvalidatorAmortized invalidatorsRef)
-  asks behaviorEnvParents >>= mapM_ (\r -> liftIO $ modifyIORef' r (subscribed :))
+  asks behaviorEnvParents >>= mapM_ (\r -> liftIO $ modifyIORef' r addToReadSet)
 
 data InvalidatorList x = InvalidatorList
   { invalidatorListSize :: !Int
@@ -1201,9 +1201,14 @@ hold v0 e = do
   defer $ SomeHoldInit h
   return h
 
+data BehaviorReadSet x
+  = ReadSetEmpty
+  | forall p. ReadSetHold (Hold x p) !(BehaviorReadSet x)
+  | forall a. ReadSetPull (PullSubscribed x a) !(BehaviorReadSet x)
+
 data BehaviorEnv x = BehaviorEnv
   { behaviorEnvInvalidator :: !(Maybe (Weak (Invalidator x)))
-  , behaviorEnvParents :: !(Maybe (IORef [SomeBehaviorSubscribed x]))
+  , behaviorEnvParents :: !(Maybe (IORef (BehaviorReadSet x)))
   , behaviorEnvHoldInits :: IORef [SomeHoldInit x]
   }
 
@@ -1219,16 +1224,12 @@ instance Monad (BehaviorM x) where
   fail s = BehaviorM $ fail s
 #endif
 
-data SomeBehaviorSubscribed x
-  = forall p. BehaviorSubscribedHold (Hold x p)
-  | forall a. BehaviorSubscribedPull (PullSubscribed x a)
-
 data PullSubscribed x a
   = PullSubscribed
   { pullSubscribedValue :: !a
   , pullSubscribedInvalidators :: !(IORef (InvalidatorList x))
   , pullSubscribedOwnInvalidator :: !(Invalidator x)
-  , pullSubscribedParents :: ![SomeBehaviorSubscribed x] -- Need to keep parent behaviors alive, or they won't let us know when they're invalidated
+  , pullSubscribedParents :: !(BehaviorReadSet x) -- Need to keep parent behaviors alive, or they won't let us know when they're invalidated
   }
 
 data Pull x a
@@ -1264,11 +1265,7 @@ data SomeHoldInit x = forall p. Patch p => SomeHoldInit !(Hold x p)
 
 data SomeDynInit x = forall p. Patch p => SomeDynInit !(Dyn x p)
 
-data SomeMergeUpdate x = SomeMergeUpdate
-  { _someMergeUpdate_update :: !(EventM x [EventSubscription x])
-  , _someMergeUpdate_invalidateHeight :: !(IO ())
-  , _someMergeUpdate_recalculateHeight :: !(IO ())
-  }
+data SomeMergeUpdate x = forall map v s. SomeMergeUpdate (EventM x [EventSubscription x]) (MergeSubscribed x map v s)
 
 newtype SomeMergeInit x = SomeMergeInit {unSomeMergeInit :: EventM x ()}
 
@@ -1368,7 +1365,7 @@ switchSubscribedHeight :: SwitchSubscribed x a -> IORef Height
 switchSubscribedHeight = eventNodeHeightRef . switchSubscribedNode
 
 data SwitchState x a
-  = SwitchLive !(Behavior x (Event x a)) !(IORef [SomeBehaviorSubscribed x]) !(Weak (Invalidator x)) !(EventSubscription x)
+  = SwitchLive !(Behavior x (Event x a)) !(IORef (BehaviorReadSet x)) !(Weak (Invalidator x)) !(EventSubscription x)
   | SwitchParentUnsubscribed
 
 data CoincidenceSubscribed x a
@@ -1542,7 +1539,7 @@ switchUncachedImpl b = Event $ \sub -> do
       (whoCreatedIORef stateRef)
   let heightRef = eventNodeHeightRef node
   invalidatorRef <- liftIO $ newIORef $ error "switchUncached: invalidator not yet created"
-  readSetRef <- liftIO $ newIORef [] -- TODO: This should be unnecessary, because it will always be filled with just the single parent behavior
+  readSetRef <- liftIO $ newIORef ReadSetEmpty -- TODO: This should be unnecessary, because it will always be filled with just the single parent behavior
   nid <- liftIO newNodeId
   let !subscribed =
         SwitchSubscribed
@@ -1580,7 +1577,7 @@ switchUncachedImpl b = Event $ \sub -> do
 subscribeSwitchCurrentParent
   :: SwitchSubscribed x a
   -> Behavior x (Event x a)
-  -> IORef [SomeBehaviorSubscribed x]
+  -> IORef (BehaviorReadSet x)
   -> IORef [SomeHoldInit x]
   -> (Event x a -> Subscriber x a -> IO (SubscribeResult x a))
   -> IO (SubscribeResult x a)
@@ -1663,17 +1660,19 @@ coincidenceUncachedImpl outer = Event $ \sub -> do
 -- 'runHostFrameFireAndRead', after the build and hold-init phases.
 propagateAndRead :: forall x b. HasSpiderTimeline x => [DSum (RootTrigger x) Identity] -> EventM x b -> EventM x b
 propagateAndRead roots after = do
-  forM_ roots $ \(RootTrigger (_, occRef, k) :=> a) -> do
+  forM_ roots $ \(RootTrigger occRef subscribedRef k :=> occurrence@(Identity a)) -> do
     occBefore <- liftIO $ do
       occBefore <- readIORef occRef
       when debugFrame
         $ debugOccurrence "propagateAndRead: one trigger fired twice in one frame"
         $ DMap.lookup k occBefore
-      writeIORef occRef $! DMap.insert k a occBefore
+      writeIORef occRef $! DMap.insert k occurrence occBefore
       return occBefore
     when (DMap.null occBefore) $ scheduleRootClear occRef
-  forM_ roots $ \(RootTrigger (subscribersRef, _, _) :=> Identity a) ->
-    propagate a subscribersRef
+    subscribed <- liftIO $ do
+      entry <- DMap.lookup k <$> readIORef subscribedRef
+      maybe (pure Nothing) (deRefWeak . rootKeySubscribed) entry
+    for_ subscribed $ propagate a . rootSubscribedSubscribers
   delayedRef <- asksEventEnv eventEnvDelayedMerges
   let go = do
         delayed <- liftIO $ readIORef delayedRef
@@ -1898,7 +1897,7 @@ subscribeAndReadRoot k r sub = do
         for_ entry $ runRootKeyTeardown (rootSubscribed r) . rootKeyTeardown
         subscribers <- WeakBag.empty
         tracePropagate (Proxy :: Proxy x) "subscribeAndReadRoot: calling rootInit"
-        teardown <- rootInit r k $ RootTrigger (subscribers, rootOccurrence r, k)
+        teardown <- rootInit r k $ RootTrigger (rootOccurrence r) (rootSubscribed r) k
         nid <- newNodeId
         let !subscribed =
               RootSubscribed
@@ -2099,16 +2098,70 @@ forgetMergeParentHeight :: IORef HeightBag -> EventSubscription x -> IO ()
 forgetMergeParentHeight heightBagRef subscription =
   modifyIORef' heightBagRef . heightBagRemoveParent =<< eventSubscriptionHeight subscription
 
-checkCycle :: HasSpiderTimeline x => EventNode x -> EventM x ()
+data MergeSubscribed x map v s = MergeSubscribed
+  { mergeSubscribedNode :: EventNode x
+  , mergeSubscribedHeight :: !(IORef Height)
+  , mergeSubscribedSubscriber :: Subscriber x (map v)
+  , mergeSubscribedParentOccurrences :: !(IORef (map v))
+  , mergeSubscribedHeightBag :: !(IORef HeightBag)
+  , mergeSubscribedParents :: !(IORef (map s))
+  , mergeSubscribedChangeSubscription :: !(IORef (MergeChangeSubscription x))
+  , mergeSubscribedPropagateAtHeight :: EventM x ()
+  }
+
+checkMergeNotUnsubscribed :: String -> MergeSubscribed x map v s -> IO ()
+checkMergeNotUnsubscribed debugNote subscribed =
+  when debugFrame $
+    readIORef (mergeSubscribedChangeSubscription subscribed) >>= \case
+      MergeChangeUnsubscribed -> error $ "merge: " <> debugNote
+      _ -> pure ()
+
+checkMergeParentCount :: IsMap map => MergeSubscribed x map v s -> IO ()
+checkMergeParentCount subscribed = do
+  parents <- readIORef $ mergeSubscribedParents subscribed
+  heights <- readIORef $ mergeSubscribedHeightBag subscribed
+  when (mapSize parents /= heightBagParentCount heights)
+    $ error
+    $ "merge: " <> show (mapSize parents) <> " parents, but the height bag has " <> show (heightBagParentCount heights)
+
+invalidateMergeHeight :: MergeSubscribed x map v s -> IO ()
+invalidateMergeHeight subscribed = do
+  checkMergeNotUnsubscribed "the height of an unsubscribed merge changes" subscribed
+  invalidateOwnHeight (mergeSubscribedHeight subscribed) (subscriberInvalidateHeight $ mergeSubscribedSubscriber subscribed)
+
+invalidateMergeHeightOnParentChange :: MergeSubscribed x map v s -> IO ()
+invalidateMergeHeightOnParentChange subscribed =
+  readIORef (mergeSubscribedChangeSubscription subscribed) >>= \case
+    -- runFrame runs the frame's unsubscriptions before this, so the merge may
+    -- already be unsubscribed
+    MergeChangeUnsubscribed -> pure ()
+    _ -> do
+      own <- readIORef $ mergeSubscribedHeight subscribed
+      case own of
+        ValidHeight -> do
+          heights <- readIORef $ mergeSubscribedHeightBag subscribed
+          case heightBagHeight heights of
+            new@ValidHeight | compareHeight own new == EQ -> pure ()
+            _ -> invalidateMergeHeight subscribed
+        InvalidHeight -> pure ()
+
+{-# INLINE recalculateMergeHeight #-}
+recalculateMergeHeight :: MergeSubscribed x map v s -> IO ()
+recalculateMergeHeight subscribed =
+  recalculateOwnHeight (mergeSubscribedHeight subscribed) (subscriberRecalculateHeight $ mergeSubscribedSubscriber subscribed) $ do
+    checkMergeNotUnsubscribed "an unsubscribed merge recalculates its height" subscribed
+    heightBagHeight <$> readIORef (mergeSubscribedHeightBag subscribed)
+
+checkCycle :: HasSpiderTimeline x => MergeSubscribed x map v s -> EventM x ()
 checkCycle subscribed = do
-  height <- liftIO $ readIORef (eventNodeHeightRef subscribed)
+  height <- liftIO $ readIORef $ mergeSubscribedHeight subscribed
   case height of
     ValidHeight -> when debugEnabled $ do
       currentHeight <- getCurrentHeight
       when ((height `compareHeight` currentHeight) /= GT)
         $ error
         $ "checkCycle: merge height " <> show height <> " not above current height " <> show currentHeight
-    InvalidHeight -> liftIO $ throwEventLoopException subscribed
+    InvalidHeight -> liftIO $ throwEventLoopException $ mergeSubscribedNode subscribed
 
 {-# INLINE genericMergeCheap #-}
 genericMergeCheap
@@ -2121,122 +2174,89 @@ genericMergeCheap getParent getInitialSubscribers updateFunc d = Event $ \sub ->
   heightBagRef <- liftIO $ newIORef heightBagEmpty
   parentsRef :: IORef (map s) <- liftIO $ newIORef $ error "merge: parentsRef not yet initialized"
   changeSubdRef <- liftIO $ newIORef MergeChangeNotSubscribed
-  subscribed <-
+  node <-
     mkEventNode
       (error "merge: heightRef not yet initialized")
       (fmap (\(_ :=> parent) -> _eventSubscription_node (getParent parent)) . mapToList <$> readIORef parentsRef)
       (whoCreatedIORef changeSubdRef)
-  let heightRef = eventNodeHeightRef subscribed
+  let -- Without 'lazy', GHC makes the closures below capture the individual
+      -- fields instead of the whole record.
+      subscribed =
+        lazy
+          MergeSubscribed
+            { mergeSubscribedNode = node
+            , mergeSubscribedHeight = eventNodeHeightRef node
+            , mergeSubscribedSubscriber = sub
+            , mergeSubscribedParentOccurrences = accumRef
+            , mergeSubscribedHeightBag = heightBagRef
+            , mergeSubscribedParents = parentsRef
+            , mergeSubscribedChangeSubscription = changeSubdRef
+            , mergeSubscribedPropagateAtHeight = propagateAtHeight
+            }
 
-      scheduleSelf height = scheduleMerge height propagateAtHeight
-
-      -- propagateAtHeight and propagateAccumulated are defined outside
-      -- scheduleSelf so that they are allocated once per subscription
-      -- instead of on every call.
       propagateAtHeight = do
-        height <- liftIO $ readIORef heightRef
+        height <- liftIO $ readIORef $ mergeSubscribedHeight subscribed
         currentHeight <- getCurrentHeight
         case height `compareHeight` currentHeight of
           LT -> error "Somehow a merge's height has been decreased after it was scheduled"
-          GT -> scheduleMerge height propagateAtHeight -- The height has been increased by a coincidence event.
-          EQ -> propagateAccumulated
-
-      propagateAccumulated = do
-        vals <- liftIO $ readIORef accumRef
-        liftIO $ writeIORef accumRef $! mapEmpty
-        -- TODO: Assert that vals is not empty
-        subscriberPropagate sub vals
-
-      invalidateMyHeight = do
-        checkNotUnsubscribed "the height of an unsubscribed merge changes"
-        invalidateOwnHeight heightRef (subscriberInvalidateHeight sub)
-
-      -- An unsubscribed merge never changes its height.
-      checkNotUnsubscribed debugNote =
-        when debugFrame $
-          readIORef changeSubdRef >>= \case
-            MergeChangeUnsubscribed -> error $ "merge: " <> debugNote
-            _ -> pure ()
-
-      checkParentCount :: IO ()
-      checkParentCount = do
-        parents <- readIORef parentsRef
-        heights <- readIORef heightBagRef
-        when (mapSize parents /= heightBagParentCount heights)
-          $ error
-          $ "merge: " <> show (mapSize parents) <> " parents, but the height bag has " <> show (heightBagParentCount heights)
-
-      recalculateMyHeight = recalculateOwnHeight heightRef (subscriberRecalculateHeight sub) $ do
-        checkNotUnsubscribed "an unsubscribed merge recalculates its height"
-        when debugEnabled checkParentCount
-        heightBagHeight <$> readIORef heightBagRef
-
-      invalidateMyHeightOnParentChange =
-        readIORef changeSubdRef >>= \case
-          -- runFrame runs the frame's unsubscriptions before this, so the
-          -- merge may already be unsubscribed. Then it keeps its height.
-          MergeChangeUnsubscribed -> pure ()
-          _ -> do
-            own <- readIORef heightRef
-            case own of
-              ValidHeight -> do
-                heights <- readIORef heightBagRef
-                case heightBagHeight heights of
-                  new@ValidHeight | compareHeight own new == EQ -> pure ()
-                  _ -> invalidateMyHeight
-              InvalidHeight -> pure ()
+          GT -> scheduleMerge height $ mergeSubscribedPropagateAtHeight subscribed -- The height has been increased by a coincidence event.
+          EQ -> do
+            vals <- liftIO $ readIORef $ mergeSubscribedParentOccurrences subscribed
+            liftIO $ writeIORef (mergeSubscribedParentOccurrences subscribed) $! mapEmpty
+            -- TODO: Assert that vals is not empty
+            subscriberPropagate (mergeSubscribedSubscriber subscribed) vals
 
       {-# INLINE parentSubscriber #-}
       parentSubscriber :: forall a. EventM x (MapKey map a) -> Subscriber x (v a)
       parentSubscriber getKey =
-        Subscriber
-          { subscriberPropagate = \a -> do
-              checkCycle subscribed
-              oldM <- liftIO $ readIORef accumRef
-              k <- getKey
-              when debugFrame
-                $ debugOccurrence "merge: one parent fired twice in one frame"
-                $ mapLookup k oldM
-              let newM = mapInsert k a oldM
-              tracePropagate (Proxy :: Proxy x) $ "  size oldM = " <> show (mapSize oldM) <> "; size newM = " <> show (mapSize newM)
-              liftIO $ writeIORef accumRef $! newM
-              when (mapNull oldM) $ do
-                -- Only schedule the firing once
-                height <- liftIO $ readIORef heightRef
-                scheduleSelf height
-          , subscriberInvalidateHeight = \old -> do
-              heights <- readIORef heightBagRef
-              let heights' = heightBagInvalidateParent old heights
-              writeIORef heightBagRef $! heights'
-              own <- readIORef heightRef
-              case own of
-                ValidHeight ->
-                  when
-                    (compareHeight (heightBagSuccHeight heights') (heightBagSuccHeight heights) == LT)
-                    invalidateMyHeight
-                InvalidHeight -> pure ()
-          , subscriberRecalculateHeight = \new -> do
-              modifyIORef' heightBagRef $ heightBagRecalculateParent new
-              own <- readIORef heightRef
-              case own of
-                ValidHeight -> when (compareHeight own new /= GT) invalidateMyHeight
-                InvalidHeight -> pure ()
-              recalculateMyHeight
-          }
+        let fields = lazy subscribed
+        in Subscriber
+             { subscriberPropagate = \a -> do
+                 checkCycle fields
+                 oldM <- liftIO $ readIORef $ mergeSubscribedParentOccurrences fields
+                 k <- getKey
+                 when debugFrame
+                   $ debugOccurrence "merge: one parent fired twice in one frame"
+                   $ mapLookup k oldM
+                 let newM = mapInsert k a oldM
+                 tracePropagate (Proxy :: Proxy x) $ "  size oldM = " <> show (mapSize oldM) <> "; size newM = " <> show (mapSize newM)
+                 liftIO $ writeIORef (mergeSubscribedParentOccurrences fields) $! newM
+                 when (mapNull oldM) $ do
+                   -- Only schedule the firing once
+                   height <- liftIO $ readIORef $ mergeSubscribedHeight fields
+                   scheduleMerge height $ mergeSubscribedPropagateAtHeight fields
+             , subscriberInvalidateHeight = \old -> do
+                 heights <- readIORef $ mergeSubscribedHeightBag fields
+                 let heights' = heightBagInvalidateParent old heights
+                 writeIORef (mergeSubscribedHeightBag fields) $! heights'
+                 own <- readIORef $ mergeSubscribedHeight fields
+                 case own of
+                   ValidHeight ->
+                     when
+                       (compareHeight (heightBagSuccHeight heights') (heightBagSuccHeight heights) == LT)
+                       (invalidateMergeHeight fields)
+                   InvalidHeight -> pure ()
+             , subscriberRecalculateHeight = \new -> do
+                 modifyIORef' (mergeSubscribedHeightBag fields) $ heightBagRecalculateParent new
+                 own <- readIORef $ mergeSubscribedHeight fields
+                 case own of
+                   ValidHeight -> when (compareHeight own new /= GT) $ invalidateMergeHeight fields
+                   InvalidHeight -> pure ()
+                 recalculateMergeHeight fields
+             }
 
       -- TODO: Be able to run as much of this as possible promptly
       updateParents patch =
-        liftIO (readIORef changeSubdRef) >>= \case
+        liftIO (readIORef $ mergeSubscribedChangeSubscription subscribed) >>= \case
           MergeChangeUnsubscribed -> return []
           _ -> do
-            oldParents <- liftIO $ readIORef parentsRef
-            (subscriptionsToKill, newParents) <- updateFunc parentSubscriber heightBagRef oldParents patch
-            liftIO $ writeIORef parentsRef $! newParents
-            when debugEnabled $ liftIO checkParentCount
+            oldParents <- liftIO $ readIORef $ mergeSubscribedParents subscribed
+            (subscriptionsToKill, newParents) <- updateFunc parentSubscriber (mergeSubscribedHeightBag subscribed) oldParents patch
+            liftIO $ writeIORef (mergeSubscribedParents subscribed) $! newParents
+            when debugEnabled $ liftIO $ checkMergeParentCount subscribed
             return subscriptionsToKill
 
-      deferParentUpdate patch =
-        defer $ SomeMergeUpdate (updateParents patch) invalidateMyHeightOnParentChange recalculateMyHeight
+      deferParentUpdate patch = defer $ SomeMergeUpdate (updateParents patch) subscribed
 
   (dm, initialParentState) <- getInitialSubscribers initialParents parentSubscriber heightBagRef
   myHeight <- liftIO $ heightBagHeight <$> readIORef heightBagRef
@@ -2245,14 +2265,14 @@ genericMergeCheap getParent getInitialSubscribers updateFunc d = Event $ \sub ->
         if heightSlotPassed currentHeight myHeight -- The merge would have fired already in this frame
           then (if mapNull dm then Nothing else Just dm, mapEmpty)
           else (Nothing, dm)
-  unless (mapNull accum) $ scheduleSelf myHeight
+  unless (mapNull accum) $ scheduleMerge myHeight propagateAtHeight
   liftIO $ writeIORef accumRef $! accum
-  liftIO $ writeIORef heightRef $! myHeight
+  liftIO $ writeIORef (eventNodeHeightRef node) $! myHeight
   liftIO $ writeIORef parentsRef $! initialParentState
-  when debugEnabled $ liftIO checkParentCount
+  when debugEnabled $ liftIO $ checkMergeParentCount subscribed
   defer $
     SomeMergeInit $
-      liftIO (readIORef changeSubdRef) >>= \case
+      liftIO (readIORef $ mergeSubscribedChangeSubscription subscribed) >>= \case
         MergeChangeNotSubscribed -> do
           let changeSubscriber = terminalSubscriber $ \patch ->
                 {-# SCC "traverseMergeChange" #-}
@@ -2261,16 +2281,17 @@ genericMergeCheap getParent getInitialSubscribers updateFunc d = Event $ \sub ->
                   deferParentUpdate patch
           SubscribeResult changeSubscription change <- subscribeAndRead (dynamicUpdated d) changeSubscriber
           for_ change deferParentUpdate
-          liftIO $ writeIORef changeSubdRef $ MergeChangeSubscribed changeSubscription
+          liftIO $ writeIORef (mergeSubscribedChangeSubscription subscribed) $ MergeChangeSubscribed changeSubscription
         _ -> pure ()
   let unsubscribeAll = do
-        parents <- readIORef parentsRef
+        parents <- readIORef $ mergeSubscribedParents subscribed
         mapFor_ parents $ unsubscribe . getParent
-        readIORef changeSubdRef >>= \case
+        writeIORef (mergeSubscribedParents subscribed) mapEmpty
+        readIORef (mergeSubscribedChangeSubscription subscribed) >>= \case
           MergeChangeSubscribed changeSubscription -> unsubscribe changeSubscription
           _ -> pure ()
-        writeIORef changeSubdRef MergeChangeUnsubscribed
-  pure $ SubscribeResult (EventSubscription unsubscribeAll (toAny (parentsRef, changeSubdRef)) subscribed) occ
+        writeIORef (mergeSubscribedChangeSubscription subscribed) MergeChangeUnsubscribed
+  pure $ SubscribeResult (EventSubscription unsubscribeAll (toAny subscribed) node) occ
 
 {-# NOINLINE [0] mergeInt #-}
 {-# SPECIALIZE mergeInt :: DynamicS Global (PatchIntMap (Event Global a)) -> Event Global (IntMap a) #-}
@@ -2427,7 +2448,7 @@ runFrame a = SpiderHost $ do
   writeIORef (eventEnvMergeUpdates env) []
   tracePropagate (Proxy :: Proxy x) "Updating merges"
   mergeSubscriptionsToKill <- runEventM $ do
-    subscriptionsToKill <- concat <$> mapM _someMergeUpdate_update mergeUpdates
+    subscriptionsToKill <- concat <$> mapM (\(SomeMergeUpdate update _) -> update) mergeUpdates
     -- Subscribing to a new merge parent coming from a patch can cause new
     -- deferred inits being added, evaluate them:
     runHoldInits (eventEnvHoldInits env) (eventEnvDynInits env) (eventEnvMergeInits env)
@@ -2435,18 +2456,17 @@ runFrame a = SpiderHost $ do
   tracePropagate (Proxy :: Proxy x) "Updating merges done"
   toReconnect <- readIORef toReconnectRef
   clearEventEnv env
-  switchSubscriptionsToKill <- fmap catMaybes . forM toReconnect $ \(SomeSwitchSubscribed subscribed) ->
-    {-# SCC "switchSubscribed" #-}
-    readIORef (switchSubscribedState subscribed) >>= \case
-      SwitchLive behavior readSetRef _ oldSubscription -> do
-        writeIORef readSetRef []
-        _ <- subscribeSwitchCurrentParent subscribed behavior readSetRef (eventEnvHoldInits env) subscribeReconnect
-        return $ Just oldSubscription
-      -- Can't happen: unsubscribing finalizes the switch's weak invalidator,
-      -- and nothing unsubscribes a switch between the assignments and here.
-      SwitchParentUnsubscribed -> error "runFrame: an unsubscribed switch was invalidated"
+  let reconnectSwitch unsubscribes (SomeSwitchSubscribed subscribed) =
+        {-# SCC "switchSubscribed" #-}
+        readIORef (switchSubscribedState subscribed) >>= \case
+          SwitchLive behavior readSetRef _ oldSubscription -> do
+            writeIORef readSetRef ReadSetEmpty
+            _ <- subscribeSwitchCurrentParent subscribed behavior readSetRef (eventEnvHoldInits env) subscribeReconnect
+            pure (unsubscribe oldSubscription : unsubscribes)
+          SwitchParentUnsubscribed -> throwIO $ ErrorCall "runFrame: an unsubscribed switch was invalidated"
+  oldCurrentParentUnsubscribes <- foldM reconnectSwitch [] toReconnect
   liftIO $ mapM_ unsubscribe mergeSubscriptionsToKill
-  liftIO $ mapM_ unsubscribe switchSubscriptionsToKill
+  liftIO $ sequence_ oldCurrentParentUnsubscribes
   let unsubscribeInner raised [] = pure raised
       unsubscribeInner raised (SomeResetCoincidence innerSubscription raisedCoincidence : rest) = do
         unsubscribe innerSubscription
@@ -2469,7 +2489,7 @@ runFrame a = SpiderHost $ do
                   InvalidHeight -> True
             when heightChanged $
               subscriberInvalidateHeight (switchSubscribedSubscriber subscribed) myHeight
-  mapM_ _someMergeUpdate_invalidateHeight mergeUpdates
+  for_ mergeUpdates $ \(SomeMergeUpdate _ subscribed) -> invalidateMergeHeightOnParentChange subscribed
   -- Raised coincidences go back to the height of their outer parent.
   forM_ raisedCoincidences $ \(SomeRaisedCoincidence subscribed) ->
     readIORef (coincidenceSubscribedOuterParent subscribed) >>= \case
@@ -2477,7 +2497,7 @@ runFrame a = SpiderHost $ do
       -- Unsubscribed in this frame: it keeps its height.
       Nothing -> pure ()
   runPendingRecalculations env
-  mapM_ _someMergeUpdate_recalculateHeight mergeUpdates
+  for_ mergeUpdates $ \(SomeMergeUpdate _ subscribed) -> recalculateMergeHeight subscribed
   forM_ toReconnect $ \(SomeSwitchSubscribed subscribed) ->
     readIORef (switchSubscribedState subscribed) >>= \case
       SwitchParentUnsubscribed -> pure ()
@@ -2776,7 +2796,6 @@ instance HasSpiderTimeline x => Reflex.Class.MonadHold (SpiderTimeline x) (Refle
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadSubscribeEvent (SpiderTimeline x) (SpiderHostFrame x) where
   {-# INLINEABLE subscribeEvent #-}
   subscribeEvent e = SpiderHostFrame $ do
-    -- TODO: Unsubscribe eventually (manually and/or with weak ref)
     val <- liftIO $ newIORef Nothing
     let recordOccurrence = setOccurrence "subscribeEvent" val
     SubscribeResult subscription occ <- subscribeAndRead (unSpiderEvent e) $ terminalSubscriber recordOccurrence
@@ -2795,37 +2814,40 @@ instance HasSpiderTimeline x => Reflex.Host.Class.ReflexHost (SpiderTimeline x) 
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReadEvent (SpiderTimeline x) (Reflex.Spider.Internal.ReadPhase x) where
   {-# NOINLINE readEvent #-}
-  readEvent h = Reflex.Spider.Internal.ReadPhase $ fmap (fmap return) $ liftIO $ do
+  readEvent h = Reflex.Spider.Internal.ReadPhase $ liftIO $ do
     result <- readIORef $ spiderEventHandleValue h
     touch h
     return result
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexCreateTrigger (SpiderTimeline x) (SpiderHost x) where
-  newEventWithTrigger = SpiderHost . fmap SpiderEvent . newEventWithTriggerIO
+  newEventWithTrigger f = SpiderHost $ do
+    (e, trigger) <- newEventWithTriggerIO f
+    return (SpiderEvent e, trigger)
   newFanEventWithTrigger f = SpiderHost $ do
-    es <- newFanEventWithTriggerIO f
-    return $ Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es
+    (es, triggers) <- newFanEventWithTriggerIO f
+    return (Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es, triggers)
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexCreateTrigger (SpiderTimeline x) (SpiderHostFrame x) where
-  newEventWithTrigger = SpiderHostFrame . EventM . liftIO . fmap SpiderEvent . newEventWithTriggerIO
+  newEventWithTrigger f = SpiderHostFrame $ EventM $ liftIO $ do
+    (e, trigger) <- newEventWithTriggerIO f
+    return (SpiderEvent e, trigger)
   newFanEventWithTrigger f = SpiderHostFrame $ EventM $ liftIO $ do
-    es <- newFanEventWithTriggerIO f
-    return $ Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es
+    (es, triggers) <- newFanEventWithTriggerIO f
+    return (Reflex.Class.EventSelector $ SpiderEvent . Reflex.Spider.Internal.select es, triggers)
 
 instance HasSpiderTimeline x => Reflex.Host.Class.MonadReflexHost (SpiderTimeline x) (SpiderHost x) where
   {-# SPECIALIZE instance Reflex.Host.Class.MonadReflexHost (SpiderTimeline Global) (SpiderHost Global) #-}
   type ReadPhase (SpiderHost x) = Reflex.Spider.Internal.ReadPhase x
-  hostFrameAndRead build getTriggers readPhase = runHostFrameFireAndRead (runSpiderHostFrame build) (runSpiderHostFrame . getTriggers) (\a -> let Reflex.Spider.Internal.ReadPhase r = readPhase a in r)
+  hostFrameAndRead = runHostFrameFireAndRead . runSpiderHostFrame
 
-runHostFrameFireAndRead :: forall x a b. HasSpiderTimeline x => EventM x a -> (a -> EventM x [DSum (RootTrigger x) Identity]) -> (a -> EventM x b) -> SpiderHost x b
-runHostFrameFireAndRead build getTriggers readPhase = do
+runHostFrameFireAndRead :: forall x a. HasSpiderTimeline x => EventM x ([DSum (RootTrigger x) Identity], Reflex.Spider.Internal.ReadPhase x a) -> SpiderHost x a
+runHostFrameFireAndRead build = do
   let t = spiderTimeline :: SpiderTimelineEnv x
   SpiderHost $ withMVar (_spiderTimeline_lock (unSTE t)) $ \_ -> unSpiderHost $ runFrame $ do
-    a <- build
+    (roots, Reflex.Spider.Internal.ReadPhase readPhase) <- build
     env <- asksEventEnv id
     runHoldInits (eventEnvHoldInits env) (eventEnvDynInits env) (eventEnvMergeInits env)
-    roots <- getTriggers a
-    propagateAndRead roots (readPhase a)
+    propagateAndRead roots readPhase
 
 unsafeNewSpiderTimelineEnv :: forall x. IO (SpiderTimelineEnv x)
 unsafeNewSpiderTimelineEnv = do
@@ -2933,7 +2955,8 @@ instance HasSpiderTimeline x => R.Reflex (SpiderTimeline x) where
   {-# INLINE fanInt #-}
   fanInt e = R.EventSelectorInt $ SpiderEvent . selectInt (fanInt (unSpiderEvent e))
 
-data RootTrigger x a = forall k. GCompare k => RootTrigger (WeakBag (Subscriber x a), IORef (DMap k Identity), k a)
+data RootTrigger x a
+  = forall k. GCompare k => RootTrigger !(IORef (DMap k Identity)) !(IORef (DMap k (RootKey x))) !(k a)
 
 data SpiderEventHandle x a = SpiderEventHandle
   { spiderEventHandleSubscription :: EventSubscription x
@@ -2990,12 +3013,15 @@ instance Monad (SpiderHostFrame x) where
   fail s = SpiderHostFrame $ fail s
 #endif
 
-newEventWithTriggerIO :: forall x a. HasSpiderTimeline x => (RootTrigger x a -> IO (IO ())) -> IO (Event x a)
+newEventWithTriggerIO :: forall x a. HasSpiderTimeline x => (RootTrigger x a -> IO (IO ())) -> IO (Event x a, RootTrigger x a)
 newEventWithTriggerIO f = do
-  es <- newFanEventWithTriggerIO $ \Refl -> f
-  return $ select es Refl
+  (es, triggers) <- newFanEventWithTriggerIO $ \Refl -> f
+  return (select es Refl, Reflex.Host.Class.selectTrigger triggers Refl)
 
-newFanEventWithTriggerIO :: (HasSpiderTimeline x, GCompare k) => (forall a. k a -> RootTrigger x a -> IO (IO ())) -> IO (EventSelector x k)
+newFanEventWithTriggerIO
+  :: (HasSpiderTimeline x, GCompare k)
+  => (forall a. k a -> RootTrigger x a -> IO (IO ()))
+  -> IO (EventSelector x k, Reflex.Host.Class.TriggerSelector (SpiderTimeline x) k)
 newFanEventWithTriggerIO f = do
   occRef <- newIORef DMap.empty
   subscribedRef <- newIORef DMap.empty
@@ -3007,7 +3033,7 @@ newFanEventWithTriggerIO f = do
           , rootInit = f
           , rootNode = node
           }
-  return $ EventSelector $ \k -> eventRoot k r
+  return (EventSelector $ \k -> eventRoot k r, Reflex.Host.Class.TriggerSelector $ RootTrigger occRef subscribedRef)
 
 newtype ReadPhase x a = ReadPhase (EventM x a) deriving (Applicative, Functor, Monad, MonadFix)
 

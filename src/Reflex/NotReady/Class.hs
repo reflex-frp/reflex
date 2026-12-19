@@ -6,6 +6,8 @@
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
+-- for the deprecated PostBuildT instance
+{-# OPTIONS_GHC -Wno-deprecations #-}
 
 module Reflex.NotReady.Class
   ( NotReady (..)
