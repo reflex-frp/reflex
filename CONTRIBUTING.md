@@ -52,7 +52,7 @@ Include version bounds whenever adding a dependency to the library stanza of the
 ### Documentation
 
 #### In the code
-We're always striving to improve documentation. Please include [haddock](https://haskell-haddock.readthedocs.io/en/latest/index.html) documentation for any added code, and update the documentation for any code you modify.
+We're always striving to improve documentation. Please include [haddock](https://haskell-haddock.readthedocs.io/latest/) documentation for any added code, and update the documentation for any code you modify.
 
 #### In the [Changelog](ChangeLog.md)
 Add an entry to the changelog when your PR:
