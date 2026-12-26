@@ -12,7 +12,7 @@ main = do
   numSubscriptions <- newIORef 0
   replicateM_ 1000 $ do
     runSpiderHost $ do
-      (e, _) <- newEventWithTrigger $ \_ -> do
+      (e, _, _) <- newLazyEventWithTrigger $ \_ -> do
         modifyIORef' numSubscriptions succ
         return $ modifyIORef' numSubscriptions pred
       _ <- runHostFrame $ hold () e

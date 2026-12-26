@@ -102,8 +102,9 @@ instance MonadAtomicRef m => MonadAtomicRef (BehaviorWriterT t w m) where
   atomicModifyRef r = lift . atomicModifyRef r
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (BehaviorWriterT t w m) where
-  newEventWithTrigger = lift . newEventWithTrigger
   newFanEventWithTrigger f = lift $ newFanEventWithTrigger f
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  newEventWithTrigger = lift newEventWithTrigger
 
 instance (Monad m, Monoid w, Reflex t) => BehaviorWriter t w (BehaviorWriterT t w m) where
   tellBehavior w = BehaviorWriterT $ modify (w :)
@@ -119,7 +120,8 @@ instance PerformEvent t m => PerformEvent t (BehaviorWriterT t w m) where
   performEvent = lift . performEvent
 
 instance TriggerEvent t m => TriggerEvent t (BehaviorWriterT t w m) where
-  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
+  newTriggerableEvent = lift newTriggerableEvent
+  newLazyTriggerableEvent = lift . newLazyTriggerableEvent
 
 instance MonadState s m => MonadState s (BehaviorWriterT t w m) where
   get = lift get

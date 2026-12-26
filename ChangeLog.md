@@ -1,8 +1,11 @@
 # Revision history for reflex
 
-## Unreleased
+## Unreleased (0.11.0.0)
 
-The goal of this release is to bring hosts closer to Reflex's denotational model of time as implemented by `Reflex.Pure`. Host functions no longer add unintended instants of their own, and the denotationally meaningful `now` event replaces `getPostBuild`.
+The goals of this release:
+
+- Bring hosts closer to Reflex's denotational model of time as implemented by `Reflex.Pure`: host functions no longer add unintended instants of their own, and the (pre-existing) denotationally meaningful `now` event is able to replace `getPostBuild`.
+- Implement optimizations and garbage collection for events which cannot or can no longer occur: in the long run this will allow us to replace the Adjustable class with a more principled way of doing effects, and enable a more expressive programming style.
 
 ### Breaking changes
 
@@ -13,11 +16,20 @@ The goal of this release is to bring hosts closer to Reflex's denotational model
 * `runPostBuildT` no longer takes a post-build event; it just unwraps `PostBuildT`. Also, `Reflex.PostBuild.Base` no longer exports `mapIntMapWithAdjustImpl` and `mapDMapWithAdjustImpl` ([#547](https://github.com/reflex-frp/reflex/pull/547)).
 * `getPostBuild` is now simply `now`, and `PostBuild` has `MonadHold` as a superclass. Functions like `listWithKey`, `networkView`, `workflowView` and `tickLossy` need `MonadHold` instead of `PostBuild` ([#547](https://github.com/reflex-frp/reflex/pull/547)).
 * `Data.FastMutableIntMap` is removed ([#556](https://github.com/reflex-frp/reflex/pull/556)).
+* `TriggerEvent` has two new methods, `newTriggerableEvent` and `newLazyTriggerableEvent`. They return a `TriggerableEvent` record with the event, a trigger function that takes an "on complete" action, and `markEnded`. The other methods have default definitions in terms of these. Instances for monad transformers get them from `lift` defaults; other instances must define them.
+* `newEventWithTrigger` no longer takes a setup callback. It returns the event, its trigger and an action that ends the event. For a setup callback, use `newLazyEventWithTrigger`, which returns the same triple. `newFanEventWithTrigger` also returns a `TriggerSelector` and an end action. A trigger stays valid for the event's whole life ([#567](https://github.com/reflex-frp/reflex/pull/567)).
+* `newEventWithTriggerRef`, `fireEventRef`, `fireEventRefAndRead` and `EventTriggerRef` are removed. Use the trigger that `newEventWithTrigger` returns ([#567](https://github.com/reflex-frp/reflex/pull/567)).
+* `readEvent` now returns `Maybe a` instead of `Maybe (m a)` ([#567](https://github.com/reflex-frp/reflex/pull/567)).
+* `MonadSubscribeEvent` has a new method, `subscribeEventUntilEnd`. Its callback runs when the event can't occur anymore.
+* `runTriggerEventT` takes a function that queues `TriggerQueueEntry`s instead of a `Chan`. With a `Chan`, pass `writeChan chan`. The host must run a `TriggerQueueEnd` action after the frame that fires the occurrences queued before it. `askEvents` is renamed to `askEnqueueTriggerInvocations` ([#567](https://github.com/reflex-frp/reflex/pull/567)).
 
 ### Deprecations
 
 * The `PostBuild` class is deprecated. Use `now` of `MonadHold` instead ([#547](https://github.com/reflex-frp/reflex/pull/547)).
+* `PostBuildT` and `runPostBuildT` are deprecated together with `PostBuild` ([#567](https://github.com/reflex-frp/reflex/pull/567)).
+* `untilReady` is deprecated. Use `runWithReplace` instead ([#559](https://github.com/reflex-frp/reflex/pull/559)).
 * The legacy `NotReady` class is deprecated and removed as a constraint from library functions. It is an artifact from early Reflex development and no longer has a purpose.
+* `newEventWithLazyTriggerWithOnComplete` is deprecated. Use `newLazyTriggerableEvent`.
 
 ### Fixes
 
@@ -25,11 +37,19 @@ The goal of this release is to bring hosts closer to Reflex's denotational model
 * `runHeadlessApp` now returns at the instant the shutdown event occurs. It used to keep going until no `performEvent` actions were left ([#547](https://github.com/reflex-frp/reflex/pull/547)).
 * `hostPerformEventT`: `performEvent` used to do nothing for occurrences at the instant `hostPerformEventT` runs its argument, like the occurrence of `now`. These actions now run, and their results occur at the next instant ([#547](https://github.com/reflex-frp/reflex/pull/547)).
 * Spider's `subscribeEvent` used to miss an occurrence at the instant it subscribes, like the occurrence of `now` ([#547](https://github.com/reflex-frp/reflex/pull/547)).
-* `DynamicWriterT`'s traversals with moves, like `traverseDMapWithKeyWithAdjustWithMove` and `mapMapWithAdjustWithMove`, lost changes of the children's written values in frames where the patch didn't insert, delete or move a key.
-* Fix a space leak in `RequesterT`'s and `PerformEventT`'s `traverseIntMapWithKeyWithAdjust` and `traverseDMapWithKeyWithAdjust`.
+* `DynamicWriterT`'s traversals with moves, like `traverseDMapWithKeyWithAdjustWithMove` and `mapMapWithAdjustWithMove`, lost changes of the children's written values in frames where the patch didn't insert, delete or move a key ([#560](https://github.com/reflex-frp/reflex/pull/560)).
+* Fix a space leak in `RequesterT`'s and `PerformEventT`'s `traverseIntMapWithKeyWithAdjust` and `traverseDMapWithKeyWithAdjust` ([#569](https://github.com/reflex-frp/reflex/pull/569)).
+* `performEvent` actions that occur in the same frame now run in the order of their `performEvent` calls. They used to run in reverse order ([#568](https://github.com/reflex-frp/reflex/pull/568)).
+* `runQueryT` no longer blocks on a query that reads a result of its caller ([#566](https://github.com/reflex-frp/reflex/pull/566)).
+* Many cycles of events without a `hold` or `switch` in them now throw an `EventLoopException` when they are subscribed. They used to recurse until the stack overflowed or the heap ran out ([#561](https://github.com/reflex-frp/reflex/pull/561)).
+* `runHeadlessApp` and `TriggerEventT` dropped the occurrences of root events without subscribers, so a subscription made later in the same frame, like the inner subscription of a `coincidence`, missed them ([#567](https://github.com/reflex-frp/reflex/pull/567)).
+* When several root events occurred in one frame, a `coincidence` could occur twice. A merge with such a `coincidence` as its patch event applied the patch twice and lost a moved key ([#567](https://github.com/reflex-frp/reflex/pull/567)).
+* An unsubscribed merge no longer keeps its parents' subscriptions alive ([#567](https://github.com/reflex-frp/reflex/pull/567)).
 
 ### Improvements
 
+* Spider now detects events that can't occur anymore, like a merge of `never`s, and unsubscribes their subscribers, so the events no longer keep them alive. An event from `TriggerEventT`'s `newTriggerEvent` ends when its trigger function is unreachable. `markEnded` and the end actions that `MonadReflexCreateTrigger` returns end a root event explicitly.
+* Merge subscriptions and behavior reads allocate less, and reconnecting many switches in one frame runs in constant stack ([#567](https://github.com/reflex-frp/reflex/pull/567)).
 * Add `hostPerformEventTAndRead`, a version of `hostPerformEventT` that also lets you read events at the instant it runs its argument and at each instant where `performEvent` results occur ([#547](https://github.com/reflex-frp/reflex/pull/547)).
 * Add `MonadSample` and `MonadHold` instances for the lazy `StateT`.
 

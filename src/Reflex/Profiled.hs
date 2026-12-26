@@ -28,7 +28,6 @@ import Control.Monad.Primitive
 import Control.Monad.Reader
 import Control.Monad.Ref
 import Control.Monad.State.Strict (StateT, execStateT, modify)
-import Data.Bifunctor
 import Data.Coerce
 import Data.Dependent.Map (DMap)
 import Data.GADT.Compare (GCompare)
@@ -226,7 +225,11 @@ instance PerformEvent t m => PerformEvent (ProfiledTimeline t) (ProfiledM m) whe
   performEvent = lift . fmap coerce . performEvent . coerce
 
 instance TriggerEvent t m => TriggerEvent (ProfiledTimeline t) (ProfiledM m) where
-  newTriggerEventWithSetup setup = first coerce <$> lift (newTriggerEventWithSetup setup)
+  newTriggerableEvent = coerceTriggerableEvent <$> lift newTriggerableEvent
+  newLazyTriggerableEvent setup = coerceTriggerableEvent <$> lift (newLazyTriggerableEvent setup)
+
+coerceTriggerableEvent :: TriggerableEvent t a -> TriggerableEvent (ProfiledTimeline t) a
+coerceTriggerableEvent (TriggerableEvent event triggerOccurrence end) = TriggerableEvent (coerce event) triggerOccurrence end
 
 instance BehaviorWriter t w m => BehaviorWriter (ProfiledTimeline t) w (ProfiledM m) where
   tellBehavior = lift . tellBehavior . coerce
@@ -256,12 +259,15 @@ instance MonadRef m => MonadRef (ProfiledM m) where
   writeRef r = lift . writeRef r
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger (ProfiledTimeline t) (ProfiledM m) where
-  newEventWithTrigger f = do
-    (e, trigger) <- lift $ newEventWithTrigger f
-    return (coerce e, trigger)
   newFanEventWithTrigger f = do
-    (es, triggers) <- lift $ newFanEventWithTrigger f
-    return (EventSelector $ \k -> coerce $ select es k, TriggerSelector (selectTrigger triggers))
+    (es, triggers, retire) <- lift $ newFanEventWithTrigger f
+    return (EventSelector $ \k -> coerce $ select es k, TriggerSelector (selectTrigger triggers), retire)
+  newLazyEventWithTrigger f = do
+    (e, rootTrigger, end) <- lift $ newLazyEventWithTrigger f
+    pure (coerce e, rootTrigger, end)
+  newEventWithTrigger = do
+    (e, rootTrigger, end) <- lift newEventWithTrigger
+    pure (coerce e, rootTrigger, end)
 
 instance MonadReader r m => MonadReader r (ProfiledM m) where
   ask = lift ask
@@ -275,6 +281,7 @@ instance ReflexHost t => ReflexHost (ProfiledTimeline t) where
 
 instance MonadSubscribeEvent t m => MonadSubscribeEvent (ProfiledTimeline t) (ProfiledM m) where
   subscribeEvent = lift . subscribeEvent . coerce
+  subscribeEventUntilEnd onEnd = lift . subscribeEventUntilEnd onEnd . coerce
 
 instance PrimMonad m => PrimMonad (ProfiledM m) where
   type PrimState (ProfiledM m) = PrimState m

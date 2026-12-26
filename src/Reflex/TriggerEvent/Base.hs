@@ -12,6 +12,7 @@ module Reflex.TriggerEvent.Base
   , runTriggerEventT
   , askEnqueueTriggerInvocations
   , TriggerInvocation (..)
+  , TriggerQueueEntry (..)
   ) where
 
 import Control.Monad.Catch (MonadCatch, MonadMask, MonadThrow)
@@ -22,6 +23,7 @@ import Control.Monad.Reader
 import Control.Monad.Ref
 import Data.Coerce
 import Data.Dependent.Sum
+import Data.IORef (mkWeakIORef, newIORef)
 import qualified Data.Semigroup as S
 
 #if !MIN_VERSION_base(4,18,0)
@@ -39,15 +41,21 @@ import Reflex.TriggerEvent.Class
 -- it occurs.
 data TriggerInvocation a = TriggerInvocation a (IO ())
 
+-- | What a call of a trigger function or of 'markEnded' queues.
+data TriggerQueueEntry t
+  = TriggerQueueOccurrence (DSum (EventTrigger t) TriggerInvocation)
+  | TriggerQueueEnd (IO ())
+
 -- | A basic implementation of 'TriggerEvent'.
-newtype TriggerEventT t m a = TriggerEventT {unTriggerEventT :: ReaderT ([DSum (EventTrigger t) TriggerInvocation] -> IO ()) m a}
+newtype TriggerEventT t m a = TriggerEventT {unTriggerEventT :: ReaderT ([TriggerQueueEntry t] -> IO ()) m a}
   deriving (Applicative, Functor, Monad, MonadAsyncException, MonadCatch, MonadException, MonadFix, MonadIO, MonadMask, MonadThrow)
 
--- | Run a 'TriggerEventT' action.  The function gets the 'TriggerInvocation's
--- of each call of a trigger function, on the thread of that call.  It should
--- queue them, for example with 'Control.Concurrent.Chan.writeChan', for the
--- thread that runs the frames in which they occur.
-runTriggerEventT :: TriggerEventT t m a -> ([DSum (EventTrigger t) TriggerInvocation] -> IO ()) -> m a
+-- | Run a 'TriggerEventT' action. The function gets the entries of each call
+-- of a trigger function or of 'markEnded', on the thread of that call, and
+-- should queue them for the thread that runs the frames. That thread must run
+-- a 'TriggerQueueEnd' action after the frame that fires the occurrences queued
+-- before it, since the event ends at the start of the next frame.
+runTriggerEventT :: TriggerEventT t m a -> ([TriggerQueueEntry t] -> IO ()) -> m a
 runTriggerEventT = runReaderT . unTriggerEventT
 
 instance MonadTrans (TriggerEventT t) where
@@ -67,18 +75,33 @@ instance PerformEvent t m => PerformEvent t (TriggerEventT t m) where
   performEvent e = lift $ performEvent e
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (TriggerEventT t m) where
-  {-# INLINEABLE newEventWithTrigger #-}
-  newEventWithTrigger = lift . newEventWithTrigger
   {-# INLINEABLE newFanEventWithTrigger #-}
   newFanEventWithTrigger f = lift $ newFanEventWithTrigger f
+  {-# INLINEABLE newLazyEventWithTrigger #-}
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  {-# INLINEABLE newEventWithTrigger #-}
+  newEventWithTrigger = lift newEventWithTrigger
 
-instance MonadReflexCreateTrigger t m => TriggerEvent t (TriggerEventT t m) where
-  {-# INLINEABLE newTriggerEventWithSetup #-}
-  newTriggerEventWithSetup setup = do
+instance (MonadReflexCreateTrigger t m, MonadIO m) => TriggerEvent t (TriggerEventT t m) where
+  {-# INLINEABLE newTriggerableEvent #-}
+  newTriggerableEvent = do
     enqueue <- askEnqueueTriggerInvocations
-    let fireWith trigger a onComplete = enqueue [trigger :=> TriggerInvocation a onComplete]
-    (e, trigger) <- lift $ newEventWithTrigger $ setup . fireWith
-    return (e, fireWith trigger)
+    (e, rootTrigger, endEvent) <- lift newEventWithTrigger
+    let end = enqueue [TriggerQueueEnd endEvent]
+    -- Once the trigger function is unreachable the event can't occur again,
+    -- so we end it.
+    triggerWeakKey <- liftIO $ newIORef ()
+    _ <- liftIO $ mkWeakIORef triggerWeakKey end
+    let triggerOccurrence a onComplete = do
+          enqueue [TriggerQueueOccurrence $ rootTrigger :=> TriggerInvocation a onComplete]
+          touch triggerWeakKey
+    pure $ TriggerableEvent e triggerOccurrence end
+  {-# INLINEABLE newLazyTriggerableEvent #-}
+  newLazyTriggerableEvent setup = do
+    enqueue <- askEnqueueTriggerInvocations
+    let fireWith rootTrigger a onComplete = enqueue [TriggerQueueOccurrence $ rootTrigger :=> TriggerInvocation a onComplete]
+    (e, rootTrigger, endEvent) <- lift $ newLazyEventWithTrigger $ setup . fireWith
+    pure $ TriggerableEvent e (fireWith rootTrigger) (enqueue [TriggerQueueEnd endEvent])
 
 instance MonadRef m => MonadRef (TriggerEventT t m) where
   type Ref (TriggerEventT t m) = Ref m
@@ -130,5 +153,5 @@ instance (S.Semigroup a, Applicative m) => S.Semigroup (TriggerEventT t m a) whe
   (<>) = liftA2 (S.<>)
 
 -- | Retrieve the function that 'runTriggerEventT' got.
-askEnqueueTriggerInvocations :: Monad m => TriggerEventT t m ([DSum (EventTrigger t) TriggerInvocation] -> IO ())
+askEnqueueTriggerInvocations :: Monad m => TriggerEventT t m ([TriggerQueueEntry t] -> IO ())
 askEnqueueTriggerInvocations = TriggerEventT ask

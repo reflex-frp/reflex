@@ -127,8 +127,9 @@ instance MonadAtomicRef m => MonadAtomicRef (DynamicWriterT t w m) where
   atomicModifyRef r = lift . atomicModifyRef r
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (DynamicWriterT t w m) where
-  newEventWithTrigger = lift . newEventWithTrigger
   newFanEventWithTrigger f = lift $ newFanEventWithTrigger f
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  newEventWithTrigger = lift newEventWithTrigger
 
 -- | Run a 'DynamicWriterT' action.  The dynamic writer output will be provided
 -- along with the result of the action.
@@ -151,7 +152,8 @@ instance PerformEvent t m => PerformEvent t (DynamicWriterT t w m) where
   performEvent = lift . performEvent
 
 instance TriggerEvent t m => TriggerEvent t (DynamicWriterT t w m) where
-  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
+  newTriggerableEvent = lift newTriggerableEvent
+  newLazyTriggerableEvent = lift . newLazyTriggerableEvent
 
 instance MonadState s m => MonadState s (DynamicWriterT t w m) where
   get = lift get

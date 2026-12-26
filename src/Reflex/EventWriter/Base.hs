@@ -227,7 +227,8 @@ instance PerformEvent t m => PerformEvent t (EventWriterT t w m) where
   performEvent = lift . performEvent
 
 instance TriggerEvent t m => TriggerEvent t (EventWriterT t w m) where
-  newTriggerEventWithSetup = lift . newTriggerEventWithSetup
+  newTriggerableEvent = lift newTriggerableEvent
+  newLazyTriggerableEvent = lift . newLazyTriggerableEvent
 
 instance MonadReader r m => MonadReader r (EventWriterT t w m) where
   ask = lift ask
@@ -244,8 +245,9 @@ instance MonadAtomicRef m => MonadAtomicRef (EventWriterT t w m) where
   atomicModifyRef r = lift . atomicModifyRef r
 
 instance MonadReflexCreateTrigger t m => MonadReflexCreateTrigger t (EventWriterT t w m) where
-  newEventWithTrigger = lift . newEventWithTrigger
   newFanEventWithTrigger f = lift $ newFanEventWithTrigger f
+  newLazyEventWithTrigger = lift . newLazyEventWithTrigger
+  newEventWithTrigger = lift newEventWithTrigger
 
 instance (MonadQuery t q m, Monad m) => MonadQuery t q (EventWriterT t w m) where
   tellQueryIncremental = lift . tellQueryIncremental

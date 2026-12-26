@@ -7,6 +7,7 @@ module Reflex.Spider.Height
   ( Height
   , pattern ZeroHeight
   , pattern InvalidHeight
+  , pattern DeadHeight
   , invalidHeightBeingTraversed
   , isUnmarkedInvalidHeight
   , pattern ValidHeight
@@ -34,6 +35,8 @@ module Reflex.Spider.Height
 
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
+
+import Reflex.Spider.DebugFlags (debugCycles)
 #if !MIN_VERSION_base(4,20,0)
 import Data.List (foldl')
 #endif
@@ -41,13 +44,6 @@ import Data.List (foldl')
 --------------------------------------------------------------------------------
 -- Height data
 --------------------------------------------------------------------------------
-
-debugCycles :: Bool
-#ifdef DEBUG_CYCLES
-debugCycles = True
-#else
-debugCycles = False
-#endif
 
 newtype Height = Height Int
   deriving (Show)
@@ -70,6 +66,10 @@ isInvalidHeight (Height h) = h == (-1000) || debugCycles && h == (-1001)
 
 isUnmarkedInvalidHeight :: Height -> Bool
 isUnmarkedInvalidHeight (Height h) = h == (-1000)
+
+-- | The height of a node that can't have occurrences now or in the future.
+pattern DeadHeight :: Height
+pattern DeadHeight = Height (-2000)
 
 pattern ValidHeight :: Height
 pattern ValidHeight <- Height ((>= 0) -> True)
@@ -94,8 +94,8 @@ maxHeight = Height maxBound
 invalidHeightBeingTraversed :: Height
 invalidHeightBeingTraversed = Height (-1001)
 
-{-# COMPLETE InvalidHeight, ValidHeight #-}
-{-# COMPLETE InvalidHeight, UnsafeValidHeight #-}
+{-# COMPLETE InvalidHeight, ValidHeight, DeadHeight #-}
+{-# COMPLETE InvalidHeight, UnsafeValidHeight, DeadHeight #-}
 
 {-# INLINE coincidenceHeight #-}
 coincidenceHeight :: Height -> Height -> Height
@@ -103,6 +103,7 @@ coincidenceHeight (UnsafeValidHeight outer) (UnsafeValidHeight inner) = Height (
 coincidenceHeight InvalidHeight ValidHeight = invalidHeight
 coincidenceHeight ValidHeight InvalidHeight = invalidHeight
 coincidenceHeight InvalidHeight InvalidHeight = invalidHeight
+coincidenceHeight outer inner = error $ "coincidenceHeight: a parent has died: " <> show outer <> " " <> show inner
 
 {-# INLINE raiseHeight #-}
 raiseHeight :: Height -> Height -> Maybe Height
@@ -123,7 +124,7 @@ compareHeight a b = error $ "compareHeight: special height(s): " <> show a <> " 
 heightSlotPassed :: Height -> Height -> Bool
 heightSlotPassed (UnsafeValidHeight current) (UnsafeValidHeight mine) = current >= mine
 heightSlotPassed ValidHeight InvalidHeight = True
-heightSlotPassed InvalidHeight _ = error "heightSlotPassed: current height is special"
+heightSlotPassed _ _ = error "heightSlotPassed: current height is special"
 
 --------------------------------------------------------------------------------
 -- Heightbag
@@ -157,12 +158,14 @@ heightBagAddParent :: Height -> HeightBag -> HeightBag
 heightBagAddParent h (HeightBag invalidParents c) = heightBagVerify $ case h of
   ValidHeight -> HeightBag invalidParents (insertHeight h c)
   InvalidHeight -> HeightBag (succ invalidParents) c
+  DeadHeight -> error "heightBagAddParent: DeadHeight"
 
 {-# INLINE heightBagRemoveParent #-}
 heightBagRemoveParent :: Height -> HeightBag -> HeightBag
 heightBagRemoveParent h b@(HeightBag invalidParents c) = heightBagVerify $ case h of
   ValidHeight -> HeightBag invalidParents (deleteHeight h b)
   InvalidHeight -> HeightBag (pred invalidParents) c
+  DeadHeight -> error "heightBagRemoveParent: DeadHeight"
 
 {-# INLINE heightBagInvalidateParent #-}
 heightBagInvalidateParent :: Height -> HeightBag -> HeightBag
@@ -196,6 +199,8 @@ heightBagVerify b@(HeightBag invalidParents c) = if
     -> error $ "heightBagVerify: more heights than parents: " <> show b
   | unsafeHeightAsInt invalidHeight `IntMap.member` c
     -> error $ "heightBagVerify: contains invalid height: " <> show b
+  | unsafeHeightAsInt DeadHeight `IntMap.member` c
+    -> error $ "heightBagVerify: contains DeadHeight: " <> show b
   | otherwise -> b
 #else
 heightBagVerify = id

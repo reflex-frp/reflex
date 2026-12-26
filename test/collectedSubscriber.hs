@@ -35,7 +35,7 @@ collectTheOnlySubscriberThen
 collectTheOnlySubscriberThen build steps = do
   setupCount <- newIORef (0 :: Int)
   (finalCount, keep) <- runSpiderHost $ do
-    (root, _) <- newEventWithTrigger $ \_ -> do
+    (root, _, _) <- newLazyEventWithTrigger $ \_ -> do
       modifyIORef' setupCount succ
       pure $ modifyIORef' setupCount pred
     case build root of
@@ -77,6 +77,7 @@ main =
     testGroup
       "collectedSubscriber"
       [ unsubscribeAfterCollection
+      , keepRecordWhileSubscribed
       , unsubscribedSwitchReleasesBehavior
       , unsubscribedSwitchIsNotInvalidated
       , mergeUnsubscribedAfterItsPatchChangedItsHeight
@@ -117,6 +118,37 @@ unsubscribeAfterCollection =
           in (inner, inner)
     ]
 
+keepRecordWhileSubscribed :: TestTree
+keepRecordWhileSubscribed =
+  testGroup
+    "a cached event keeps its record while a subscription is alive"
+    [ testCase name $ do
+        parentSubscriptions <- newIORef (0 :: Int)
+        runSpiderHost $ do
+          (root, _) <- newEventAndTrigger
+          let countedRoot = S.SpiderEvent $ S.Event $ \sub -> do
+                liftIO $ modifyIORef' parentSubscriptions succ
+                S.subscribeAndRead (S.unSpiderEvent root) sub
+              cached = build countedRoot
+          first <- runHostFrame $ subscribeEvent cached
+          liftIO collectAndSettle
+          _ <- runHostFrame $ subscribeEvent cached
+          _ <- liftIO $ evaluate first
+          pure ()
+        readIORef parentSubscriptions >>= assertEqual "subscriptions to the parent" 1
+    | (name, build) <-
+        [ ("cacheEvent", S.SpiderEvent . S.cacheEvent . S.unSpiderEvent)
+        , ("push", push (pure . Just . (+ 1)))
+        , ("mergeInt", \e -> leftmost [e])
+        , ("merge", \e -> fmapCheap (sum . Map.elems) $ mergeMap $ Map.singleton (0 :: Int) e)
+        , ("fan", \e -> select (fanMap (fmapCheap (Map.singleton (0 :: Int)) e)) (Const2 0))
+        , ("fanInt", \e -> selectInt (fanInt (fmapCheap (IntMap.singleton 0) e)) 0)
+        , ("switch", switch . constant)
+        , ("coincidence", \e -> coincidence (fmapCheap (const e) e))
+        ]
+          :: [(String, Event T Int -> Event T Int)]
+    ]
+
 subscribeSwitchOverPull :: Behavior T Int -> Event T Int -> S.SpiderHostFrame Global (S.EventSubscription Global, Weak (IORef ()))
 subscribeSwitchOverPull held inner = S.SpiderHostFrame $ do
   captured <- liftIO $ newIORef ()
@@ -128,11 +160,11 @@ subscribeSwitchOverPull held inner = S.SpiderHostFrame $ do
       ignore =
         S.Subscriber
           { S.subscriberPropagate = \_ -> pure ()
-          , S.subscriberInvalidateHeight = \_ -> pure ()
-          , S.subscriberRecalculateHeight = \_ -> pure ()
+          , S.subscriberParentHeightChanged = \_ _ -> pure ()
           }
-  S.SubscribeResult subscription _ <- S.subscribeAndRead (S.switchUncached behavior) ignore
-  pure (subscription, weakCaptured)
+  S.subscribeAndRead (S.switchUncached behavior) ignore >>= \case
+    S.SubscribeResult subscription _ -> pure (subscription, weakCaptured)
+    S.EventDead -> error "subscribeSwitchOverPull: the switch has died"
 
 unsubscribedSwitchReleasesBehavior :: TestTree
 unsubscribedSwitchReleasesBehavior =
