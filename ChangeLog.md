@@ -1,11 +1,13 @@
 # Revision history for reflex
 
-## Unreleased (0.11.0.0)
+## 0.11.0.0
 
 The goals of this release:
 
 - Bring hosts closer to Reflex's denotational model of time as implemented by `Reflex.Pure`: host functions no longer add unintended instants of their own, and the (pre-existing) denotationally meaningful `now` event is able to replace `getPostBuild`.
-- Implement optimizations and garbage collection for events which cannot or can no longer occur: in the long run this will allow us to replace the Adjustable class with a more principled way of doing effects, and enable a more expressive programming style.
+- Implement optimizations and garbage collection for events which cannot occur (any longer). In the long run this will allow us to replace the Adjustable class with a more principled way of doing effects, and enable a more expressive programming style.
+
+There are a few breaking changes, mostly for implementers of Reflex hosts. See below.
 
 ### Breaking changes
 
